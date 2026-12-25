@@ -71,6 +71,33 @@ impl Hub {
         broadcast(&rooms, &group_room(group_id), sender, &message.to_string());
     }
 
+    /// Tells everyone in `members` that a group they know about changed.
+    pub async fn group_changed(&self, group_id: &str, members: &[String]) {
+        let event = json!({"type": "group-changed", "group": group_id});
+        for member in members {
+            self.notify(member, &event).await;
+        }
+    }
+
+    /// Stops relaying a group to a former member who still has it open.
+    pub async fn leave_group(&self, group_id: &str, username: &str) {
+        self.disconnect(&group_room(group_id), username).await;
+    }
+
+    /// Hides `contact` from someone they just blocked.
+    pub async fn block(&self, contact: &str, blocked: &str) {
+        self.disconnect(&direct_room(contact, blocked), blocked)
+            .await;
+    }
+
+    async fn disconnect(&self, room: &str, peer: &str) {
+        let mut rooms = self.rooms.lock().await;
+        let current = rooms.get(room).and_then(|peers| peers.get(peer)).cloned();
+        if let Some(tx) = current {
+            remove_current_peer_and_broadcast(&mut rooms, room, peer, &tx);
+        }
+    }
+
     async fn notify(&self, username: &str, event: &Value) {
         let rooms = self.rooms.lock().await;
         broadcast(&rooms, &notify_room(username), "", &event.to_string());
@@ -86,6 +113,10 @@ pub async fn store_direct(
     payload: &Value,
     silent: bool,
 ) -> io::Result<()> {
+    if state.blocks.is_blocked(recipient, sender)? {
+        // The sender is not told, so that blocking has no consequences.
+        return Ok(());
+    }
     let room = direct_room(sender, recipient);
     let frame = state.mailbox.store(&room, sender, payload, silent)?;
     let delivered = {
@@ -178,9 +209,16 @@ fn authorize(request: &Request, state: &AppState) -> io::Result<Option<Connectio
     if !state.auth.user_exists(&contact)? {
         return Err(not_found("contact username does not exist"));
     }
+    // Someone who was blocked waits in a room of their own, where the contact
+    // never appears.
+    let room = if state.blocks.is_blocked(&contact, &username)? {
+        format!("blocked:{username}>{contact}")
+    } else {
+        direct_room(&username, &contact)
+    };
     Ok(Some(Connection {
         peer: username.clone(),
-        room: direct_room(&username, &contact),
+        room,
         channel: Channel::Direct { contact },
         username,
     }))
@@ -293,6 +331,8 @@ async fn handle_message(
             None => Ok(()),
         },
         (Channel::Group { id }, "group-e2ee") if message["payload"].is_object() => {
+            // They may have left the group since they connected.
+            state.groups.require_member(username, id)?;
             let payload = &message["payload"];
             if message["transient"] == true {
                 let frame = json!({"type": "group-e2ee", "from": username, "payload": payload});
@@ -323,16 +363,27 @@ async fn handle_message(
             ) {
                 Ok(()) => confirm(tx, &message),
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                    let event = json!({
-                        "type": "schedule-rejected",
-                        "ref": reference,
-                        "error": error.to_string(),
-                    });
-                    let _ = tx.send(Outgoing::Text(event.to_string()));
+                    reject_schedule(tx, reference, &error);
                 }
                 Err(error) => return Err(error),
             }
             Ok(())
+        }
+        (Channel::Direct { .. } | Channel::Group { .. }, "schedule-part")
+            if message["payload"].is_object() =>
+        {
+            let reference = message["ref"].as_str().unwrap_or_default();
+            let part = message["part"].as_i64().unwrap_or(-1);
+            match state
+                .schedule
+                .add_part(username, reference, part, &message["payload"])
+            {
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    reject_schedule(tx, reference, &error);
+                    Ok(())
+                }
+                result => result,
+            }
         }
         (Channel::Direct { .. } | Channel::Group { .. }, "unschedule") => {
             let reference = message["ref"].as_str().unwrap_or_default();
@@ -369,6 +420,15 @@ fn confirm(tx: &PeerSender, message: &Value) {
         let event = json!({"type": "store-ack", "ref": message["ref"]});
         let _ = tx.send(Outgoing::Text(event.to_string()));
     }
+}
+
+fn reject_schedule(tx: &PeerSender, reference: &str, error: &io::Error) {
+    let event = json!({
+        "type": "schedule-rejected",
+        "ref": reference,
+        "error": error.to_string(),
+    });
+    let _ = tx.send(Outgoing::Text(event.to_string()));
 }
 
 /// Stores a copy for every other member until they acknowledge it, handing it
@@ -409,9 +469,18 @@ async fn store_group(
 pub async fn deliver_scheduled(state: &AppState) -> io::Result<()> {
     for message in state.schedule.due(unix_seconds())? {
         let (sender, payload) = (&message.sender, &message.payload);
-        match &message.target {
-            Target::Direct(contact) => store_direct(state, sender, contact, payload, false).await?,
-            Target::Group(id) => store_group(state, sender, id, payload, false).await?,
+        let pieces = message.parts.iter().map(|part| (part, true));
+        for (payload, silent) in pieces.chain([(payload, false)]) {
+            match &message.target {
+                Target::Direct(contact) => {
+                    store_direct(state, sender, contact, payload, silent).await?;
+                }
+                // Unless they left the group in the meantime.
+                Target::Group(id) if state.groups.require_member(sender, id).is_ok() => {
+                    store_group(state, sender, id, payload, silent).await?;
+                }
+                Target::Group(_) => {}
+            }
         }
         state.schedule.remove(sender, &message.reference)?;
     }
@@ -670,6 +739,66 @@ mod tests {
             state.groups.list_for_user("bob").unwrap()[0].unread_count,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_people_are_ignored_without_noticing() {
+        let (address, state) = server().await;
+        let alice = register(&state, "alice");
+        let bob = register(&state, "bob");
+        let query = format!("token={bob}&contact=alice");
+        let (_, mut watcher) = Client::open(address, &format!("token={alice}&contact=bob")).await;
+        watcher.receive("welcome").await;
+        let (_, mut open) = Client::open(address, &query).await;
+        assert_eq!(watcher.receive("presence").await["event"], "joined");
+        state.blocks.set("alice", "bob", true).unwrap();
+        state.hub.block("alice", "bob").await;
+        assert_eq!(watcher.receive("presence").await["event"], "left");
+
+        let (_, mut again) = Client::open(address, &query).await;
+        assert_eq!(again.receive("welcome").await["existingPeers"], 0);
+        for client in [&mut open, &mut again] {
+            client
+                .send(json!({"type": "store", "payload": {}, "ref": "x"}))
+                .await;
+            client.receive("store-ack").await;
+        }
+        assert!(state.mailbox.list_for_peer("alice").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn former_members_hear_and_say_nothing_more() {
+        let (address, state) = server().await;
+        let tokens = ["alice", "bob", "carol"].map(|name| register(&state, name));
+        let members = ["bob".to_string(), "carol".to_string()];
+        let group = state.groups.create("alice", "Trio", &members).unwrap().id;
+        let query = |index: usize| format!("token={}&group={group}", tokens[index]);
+        let (_, mut alice) = Client::open(address, &query(0)).await;
+        let (_, mut bob) = Client::open(address, &query(1)).await;
+        bob.receive("welcome").await;
+        bob.send(json!({"type": "schedule", "ref": "late", "deliverAt": 0, "payload": {}}))
+            .await;
+        bob.receive("store-ack").await;
+
+        state.groups.remove_member("alice", &group, "bob").unwrap();
+        state.hub.leave_group(&group, "bob").await;
+        deliver_scheduled(&state).await.unwrap();
+        bob.send(json!({"type": "group-e2ee", "payload": {"n": "bob"}}))
+            .await;
+        alice
+            .send(json!({"type": "group-e2ee", "payload": {"n": "alice"}, "ref": "a"}))
+            .await;
+        alice.receive("store-ack").await;
+        assert!(
+            state
+                .mailbox
+                .pending_group(&group, "bob")
+                .unwrap()
+                .is_empty()
+        );
+        let pending = state.mailbox.pending_group(&group, "carol").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("alice"));
     }
 
     #[tokio::test]

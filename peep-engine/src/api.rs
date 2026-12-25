@@ -75,6 +75,33 @@ struct Group {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RenameGroup {
+    group_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddMembers {
+    group_id: String,
+    members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveMember {
+    group_id: String,
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct SetBlock {
+    contact: String,
+    blocked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct KeyEnvelopes {
     group_id: String,
     envelopes: Vec<GroupKeyEnvelopeInput>,
@@ -242,7 +269,47 @@ async fn authenticated(
         }
         "/api/groups/create" => {
             let input = parse::<CreateGroup>(&body)?;
+            state.blocks.require_welcome(username, &input.members)?;
             json!(state.groups.create(username, &input.name, &input.members)?)
+        }
+        "/api/groups/rename" => {
+            let input = parse::<RenameGroup>(&body)?;
+            state
+                .groups
+                .rename(username, &input.group_id, &input.name)?;
+            let members = state.groups.members(&input.group_id)?;
+            state.hub.group_changed(&input.group_id, &members).await;
+            json!({"ok": true})
+        }
+        "/api/groups/members/add" => {
+            let input = parse::<AddMembers>(&body)?;
+            state.blocks.require_welcome(username, &input.members)?;
+            state
+                .groups
+                .add_members(username, &input.group_id, &input.members)?;
+            let members = state.groups.members(&input.group_id)?;
+            state.hub.group_changed(&input.group_id, &members).await;
+            json!({"ok": true})
+        }
+        "/api/groups/members/remove" => {
+            let input = parse::<RemoveMember>(&body)?;
+            let member = normalize_username(&input.username)?;
+            let group = input.group_id;
+            let members = state.groups.members(&group)?;
+            state.groups.remove_member(username, &group, &member)?;
+            state.hub.leave_group(&group, &member).await;
+            state.sfu.leave(&group, &member).await;
+            state.hub.group_changed(&group, &members).await;
+            json!({"ok": true})
+        }
+        "/api/blocks/list" => json!({"blocked": state.blocks.list(username)?}),
+        "/api/blocks/set" => {
+            let input = parse::<SetBlock>(&body)?;
+            let contact = state.blocks.set(username, &input.contact, input.blocked)?;
+            if input.blocked {
+                state.hub.block(username, &contact).await;
+            }
+            json!({"ok": true})
         }
         "/api/groups/list" => json!({"groups": state.groups.list_for_user(username)?}),
         "/api/groups/member-keys" => {

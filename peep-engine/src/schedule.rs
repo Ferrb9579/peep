@@ -13,7 +13,11 @@ use crate::db::{Database, invalid, to_io_error, unix_seconds};
 const MAX_PER_SENDER: i64 = 100;
 const MAX_DELAY_SECONDS: i64 = 366 * 24 * 60 * 60;
 const MAX_REFERENCE_BYTES: usize = 128;
-const BATCH: i64 = 100;
+const BATCH: i64 = 20;
+/// Enough for ten of the largest attachments once encrypted.
+const MAX_PART_BYTES: i64 = 160 * 1024 * 1024;
+const MAX_PARTS: i64 = 2000;
+const ABANDONED_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -36,6 +40,8 @@ pub struct Scheduled {
     pub reference: String,
     pub target: Target,
     pub payload: Value,
+    /// Pieces of an attachment that go ahead of [`Self::payload`].
+    pub parts: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -46,6 +52,58 @@ pub struct ScheduleStore {
 impl ScheduleStore {
     pub fn new(database: Database) -> Self {
         Self { database }
+    }
+
+    /// Keeps one piece of an attachment until [`Self::add`] completes it.
+    pub fn add_part(
+        &self,
+        sender: &str,
+        reference: &str,
+        part: i64,
+        payload: &Value,
+    ) -> io::Result<()> {
+        if reference.is_empty() || reference.len() > MAX_REFERENCE_BYTES {
+            return Err(invalid("scheduled message has an invalid reference"));
+        }
+        if !(0..MAX_PARTS).contains(&part) {
+            return Err(invalid("this attachment is too large to schedule"));
+        }
+        let payload = payload.to_string();
+        let now = unix_seconds();
+        let connection = self.database.lock()?;
+        if part == 0 {
+            // The upload starts over; also forget uploads that never finished.
+            connection
+                .execute(
+                    "DELETE FROM scheduled_parts WHERE sender = ?1 AND (reference = ?2
+                     OR created_at < ?3 AND NOT EXISTS (
+                         SELECT 1 FROM scheduled_messages AS message
+                         WHERE message.sender = scheduled_parts.sender
+                           AND message.reference = scheduled_parts.reference))",
+                    params![sender, reference, now - ABANDONED_SECONDS],
+                )
+                .map_err(to_io_error)?;
+        }
+        let used: i64 = connection
+            .prepare_cached(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM scheduled_parts WHERE sender = ?1",
+            )
+            .and_then(|mut statement| statement.query_row(params![sender], |row| row.get(0)))
+            .map_err(to_io_error)?;
+        if used + payload.len() as i64 > MAX_PART_BYTES {
+            return Err(invalid("your scheduled attachments take up too much space"));
+        }
+        connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO scheduled_parts
+                     (sender, reference, part, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![sender, reference, part, payload, now])
+            })
+            .map_err(to_io_error)?;
+        Ok(())
     }
 
     /// Adds a message, or replaces the sender's one with the same reference.
@@ -97,11 +155,16 @@ impl ScheduleStore {
 
     /// Returns whether the message was still waiting.
     pub fn remove(&self, sender: &str, reference: &str) -> io::Result<bool> {
-        let removed = self
-            .database
-            .lock()?
+        let connection = self.database.lock()?;
+        let removed = connection
             .execute(
                 "DELETE FROM scheduled_messages WHERE sender = ?1 AND reference = ?2",
+                params![sender, reference],
+            )
+            .map_err(to_io_error)?;
+        connection
+            .execute(
+                "DELETE FROM scheduled_parts WHERE sender = ?1 AND reference = ?2",
                 params![sender, reference],
             )
             .map_err(to_io_error)?;
@@ -114,6 +177,12 @@ impl ScheduleStore {
             .prepare_cached(
                 "SELECT sender, reference, target, is_group, payload FROM scheduled_messages
                  WHERE deliver_at <= ?1 ORDER BY deliver_at, rowid LIMIT ?2",
+            )
+            .map_err(to_io_error)?;
+        let mut parts = connection
+            .prepare_cached(
+                "SELECT payload FROM scheduled_parts
+                 WHERE sender = ?1 AND reference = ?2 ORDER BY part",
             )
             .map_err(to_io_error)?;
         let rows = statement
@@ -130,6 +199,7 @@ impl ScheduleStore {
                             Target::Direct(target)
                         },
                         payload: Value::Null,
+                        parts: Vec::new(),
                     },
                     row.get::<_, String>(4)?,
                 ))
@@ -138,6 +208,13 @@ impl ScheduleStore {
         rows.map(|row| {
             let (mut message, payload) = row.map_err(to_io_error)?;
             message.payload = serde_json::from_str(&payload).map_err(to_io_error)?;
+            message.parts = parts
+                .query_map(params![message.sender, message.reference], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(to_io_error)?
+                .map(|part| serde_json::from_str(&part.map_err(to_io_error)?).map_err(to_io_error))
+                .collect::<io::Result<_>>()?;
             Ok(message)
         })
         .collect()
@@ -171,6 +248,41 @@ mod tests {
         assert!(!store.remove("mallory", "a").unwrap());
         assert!(store.remove("alice", "a").unwrap());
         assert!(!store.remove("alice", "a").unwrap());
+    }
+
+    #[test]
+    fn attachments_keep_their_order_and_leave_nothing_behind() {
+        let store = ScheduleStore::new(Database::open(":memory:").unwrap());
+        let now = unix_seconds();
+        let bob = Target::Direct("bob".into());
+        let upload = |text: &str| {
+            for part in 0..3 {
+                store
+                    .add_part("alice", "file", part, &json!(format!("{text}{part}")))
+                    .unwrap();
+            }
+        };
+        store.add_part("alice", "file", 7, &json!("stale")).unwrap();
+        upload("old");
+        assert!(store.due(now).unwrap().is_empty(), "not complete yet");
+        upload("new");
+        store
+            .add("alice", "file", &bob, &json!("end"), now)
+            .unwrap();
+        let due = store.due(now).unwrap();
+        assert_eq!(due[0].parts, ["new0", "new1", "new2"]);
+        assert_eq!(due[0].payload, "end");
+        assert!(
+            store
+                .add_part("alice", "file", MAX_PARTS, &json!(1))
+                .is_err()
+        );
+
+        store.remove("alice", "file").unwrap();
+        store
+            .add("alice", "file", &bob, &json!("end"), now)
+            .unwrap();
+        assert!(store.due(now).unwrap()[0].parts.is_empty());
     }
 
     #[test]

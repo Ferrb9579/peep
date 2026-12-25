@@ -29,6 +29,9 @@ pub struct MemberPublicKey {
 pub struct GroupKeyEnvelopeInput {
     pub username: String,
     pub encrypted_key: String,
+    /// Raised whenever the group's key is replaced.
+    #[serde(default)]
+    pub epoch: i64,
 }
 
 impl KeyStore {
@@ -115,12 +118,20 @@ impl KeyStore {
             transaction
                 .execute(
                     "INSERT INTO group_key_envelopes
-                         (group_id, user_id, encrypted_key, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
+                         (group_id, user_id, encrypted_key, updated_at, epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(group_id, user_id) DO UPDATE SET
                          encrypted_key = excluded.encrypted_key,
-                         updated_at = excluded.updated_at",
-                    params![group_id, user_id, encrypted_key, unix_seconds()],
+                         updated_at = excluded.updated_at,
+                         epoch = excluded.epoch
+                     WHERE excluded.epoch >= group_key_envelopes.epoch",
+                    params![
+                        group_id,
+                        user_id,
+                        encrypted_key,
+                        unix_seconds(),
+                        envelope.epoch
+                    ],
                 )
                 .map_err(to_io_error)?;
         }

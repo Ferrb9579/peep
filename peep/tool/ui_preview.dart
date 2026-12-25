@@ -9,18 +9,27 @@ import 'package:peep/ui/media_settings_sheet.dart';
 import 'package:peep/ui/messenger_home.dart';
 import 'package:peep/ui/peep_theme.dart';
 
-void main() => runApp(
-  MaterialApp(
+void main() => runApp(const PreviewApp());
+
+class PreviewApp extends StatelessWidget {
+  const PreviewApp({super.key, this.screen});
+
+  /// Shown first; otherwise the `screen` query parameter decides.
+  final String? screen;
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
     title: 'Peep · UI preview',
     theme: buildPeepTheme(),
     darkTheme: buildPeepTheme(Brightness.dark),
     debugShowCheckedModeBanner: false,
-    home: const _Gallery(),
-  ),
-);
+    home: _Gallery(screen: screen),
+  );
+}
 
 class _Gallery extends StatefulWidget {
-  const _Gallery();
+  const _Gallery({this.screen});
+  final String? screen;
   @override
   State<_Gallery> createState() => _GalleryState();
 }
@@ -33,7 +42,7 @@ class _GalleryState extends State<_Gallery> {
   @override
   void initState() {
     super.initState();
-    _screen = Uri.base.queryParameters['screen'] ?? 'home';
+    _screen = widget.screen ?? Uri.base.queryParameters['screen'] ?? 'home';
     _controllers[0].text = 'ws://127.0.0.1:8787/ws';
   }
 

@@ -703,30 +703,37 @@ class _ConversationPanelState extends State<ConversationPanel> {
           ),
         ),
         Expanded(
-          child: Focus(
-            onKeyEvent: _composerKey,
-            child: TextField(
-              controller: widget.messageController,
-              focusNode: _composerFocus,
-              enabled: widget.canType,
-              minLines: 1,
-              maxLines: 6,
-              textCapitalization: TextCapitalization.sentences,
-              textInputAction: _desktop
-                  ? TextInputAction.newline
-                  : TextInputAction.send,
-              onSubmitted: (_) => _send(),
-              decoration: const InputDecoration(
-                hintText: 'Message',
-                filled: false,
-                isDense: true,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                disabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                contentPadding: EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 12,
+          // As tall as the buttons, with a single line centred between them.
+          child: Container(
+            constraints: const BoxConstraints(
+              minHeight: kMinInteractiveDimension,
+            ),
+            alignment: Alignment.center,
+            child: Focus(
+              onKeyEvent: _composerKey,
+              child: TextField(
+                controller: widget.messageController,
+                focusNode: _composerFocus,
+                enabled: widget.canType,
+                minLines: 1,
+                maxLines: 6,
+                textCapitalization: TextCapitalization.sentences,
+                textInputAction: _desktop
+                    ? TextInputAction.newline
+                    : TextInputAction.send,
+                onSubmitted: (_) => _send(),
+                decoration: const InputDecoration(
+                  hintText: 'Message',
+                  filled: false,
+                  isDense: true,
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  disabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 12,
+                  ),
                 ),
               ),
             ),

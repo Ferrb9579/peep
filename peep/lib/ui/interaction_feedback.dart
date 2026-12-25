@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 
 Duration peepMotion(BuildContext context) =>
@@ -7,9 +9,21 @@ Duration peepMotion(BuildContext context) =>
 
 void showPeepFeedback(BuildContext context, String message) {
   final messenger = ScaffoldMessenger.of(context);
+  final width = MediaQuery.sizeOf(context).width;
   messenger
     ..clearSnackBars()
-    ..showSnackBar(SnackBar(content: Text(message)));
+    ..showSnackBar(
+      SnackBar(
+        content: Text(message),
+        // Clear of the message field and the navigation bar.
+        margin: EdgeInsets.fromLTRB(
+          max(16, (width - 420) / 2),
+          0,
+          max(16, (width - 420) / 2),
+          84,
+        ),
+      ),
+    );
 }
 
 /// Adds tactile pointer feedback without taking over a button's gestures,

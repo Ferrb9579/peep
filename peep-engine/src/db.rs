@@ -108,6 +108,20 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
     PRIMARY KEY(sender, reference)
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_deliver_at ON scheduled_messages(deliver_at);
+CREATE TABLE IF NOT EXISTS scheduled_parts (
+    sender TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(sender, reference, part)
+);
+CREATE TABLE IF NOT EXISTS blocks (
+    username TEXT NOT NULL,
+    blocked TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(username, blocked)
+) WITHOUT ROWID;
 ";
 
 /// One WAL connection shared by all stores. Statements are short, so a single
@@ -155,9 +169,24 @@ fn migrate(connection: &mut Connection) -> io::Result<()> {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(to_io_error)?;
-    if version >= 1 {
-        return Ok(());
+    if version < 1 {
+        migrate_sessions(connection)?;
     }
+    if version < 2 {
+        // Counts how often a group's key was replaced.
+        connection
+            .execute_batch(
+                "BEGIN;
+                 ALTER TABLE group_key_envelopes ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )
+            .map_err(to_io_error)?;
+    }
+    Ok(())
+}
+
+fn migrate_sessions(connection: &mut Connection) -> io::Result<()> {
     let transaction = connection.transaction().map_err(to_io_error)?;
     transaction
         .execute_batch(

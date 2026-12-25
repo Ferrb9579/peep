@@ -1,6 +1,6 @@
 use std::io;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::{
@@ -133,6 +133,124 @@ impl GroupStore {
         .collect()
     }
 
+    fn require_owner(connection: &Connection, username: &str, group_id: &str) -> io::Result<()> {
+        let user = require_group_member(connection, username, group_id)?;
+        let owner: i64 = connection
+            .query_row(
+                "SELECT owner_user_id FROM groups WHERE id = ?1",
+                params![group_id],
+                |row| row.get(0),
+            )
+            .map_err(to_io_error)?;
+        if user != owner {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "only the group's owner can do that",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn rename(&self, username: &str, group_id: &str, name: &str) -> io::Result<()> {
+        let name = normalize_group_name(name)?;
+        let connection = self.database.lock()?;
+        Self::require_owner(&connection, username, group_id)?;
+        connection
+            .execute(
+                "UPDATE groups SET name = ?1 WHERE id = ?2",
+                params![name, group_id],
+            )
+            .map_err(to_io_error)?;
+        Ok(())
+    }
+
+    pub fn add_members(
+        &self,
+        username: &str,
+        group_id: &str,
+        members: &[String],
+    ) -> io::Result<()> {
+        let mut connection = self.database.lock()?;
+        let transaction = connection.transaction().map_err(to_io_error)?;
+        Self::require_owner(&transaction, username, group_id)?;
+        for member in members {
+            let member_id = require_user_id(&transaction, &normalize_username(member)?)?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO group_members (group_id, user_id, role, created_at)
+                     VALUES (?1, ?2, 'member', ?3)",
+                    params![group_id, member_id, unix_seconds()],
+                )
+                .map_err(to_io_error)?;
+        }
+        if members_for_group(&transaction, group_id)?.len() > MAX_GROUP_MEMBERS {
+            return Err(invalid(format!(
+                "group cannot have more than {MAX_GROUP_MEMBERS} members"
+            )));
+        }
+        transaction.commit().map_err(to_io_error)
+    }
+
+    /// Owners can remove anyone, and everyone can leave. The longest-standing
+    /// member takes over from an owner who leaves; the last one out ends it.
+    pub fn remove_member(&self, username: &str, group_id: &str, member: &str) -> io::Result<()> {
+        let member = normalize_username(member)?;
+        let mut connection = self.database.lock()?;
+        let transaction = connection.transaction().map_err(to_io_error)?;
+        if member == username {
+            require_group_member(&transaction, username, group_id)?;
+        } else {
+            Self::require_owner(&transaction, username, group_id)?;
+        }
+        let member_id = require_group_member(&transaction, &member, group_id)?;
+        for statement in [
+            "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+            "DELETE FROM group_key_envelopes WHERE group_id = ?1 AND user_id = ?2",
+        ] {
+            transaction
+                .execute(statement, params![group_id, member_id])
+                .map_err(to_io_error)?;
+        }
+        transaction
+            .execute(
+                "DELETE FROM group_deliveries WHERE group_id = ?1 AND username = ?2",
+                params![group_id, member],
+            )
+            .map_err(to_io_error)?;
+        let successor: Option<i64> = transaction
+            .query_row(
+                "SELECT user_id FROM group_members WHERE group_id = ?1
+                 ORDER BY role = 'owner' DESC, created_at, user_id LIMIT 1",
+                params![group_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(to_io_error)?;
+        match successor {
+            Some(owner) => {
+                transaction
+                    .execute(
+                        "UPDATE groups SET owner_user_id = ?2 WHERE id = ?1",
+                        params![group_id, owner],
+                    )
+                    .and_then(|_| {
+                        transaction.execute(
+                            "UPDATE group_members SET role = 'owner'
+                             WHERE group_id = ?1 AND user_id = ?2",
+                            params![group_id, owner],
+                        )
+                    })
+                    .map_err(to_io_error)?;
+            }
+            None => {
+                transaction
+                    .execute("DELETE FROM groups WHERE id = ?1", params![group_id])
+                    .map_err(to_io_error)?;
+            }
+        }
+        transaction.commit().map_err(to_io_error)
+    }
+
     pub fn members(&self, group_id: &str) -> io::Result<Vec<String>> {
         members_for_group(&*self.database.lock()?, group_id)
     }
@@ -171,6 +289,45 @@ fn normalize_group_name(name: &str) -> io::Result<&str> {
 mod tests {
     use super::*;
     use crate::auth::AuthStore;
+
+    #[test]
+    fn owners_manage_members_and_hand_over_when_they_leave() {
+        let database = Database::open(":memory:").unwrap();
+        let auth = AuthStore::new(database.clone());
+        for name in ["owner", "first", "second"] {
+            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026")
+                .unwrap();
+        }
+        let groups = GroupStore::new(database);
+        let id = groups
+            .create("owner", "Trip", &["first".into()])
+            .unwrap()
+            .id;
+        assert!(groups.rename("first", &id, "Mine").is_err());
+        assert!(
+            groups
+                .add_members("first", &id, &["second".into()])
+                .is_err()
+        );
+        groups.rename("owner", &id, "Summer trip").unwrap();
+        groups
+            .add_members("owner", &id, &["second".into()])
+            .unwrap();
+        assert_eq!(groups.members(&id).unwrap(), ["first", "owner", "second"]);
+        assert!(groups.remove_member("first", &id, "second").is_err());
+
+        groups.remove_member("owner", &id, "owner").unwrap();
+        let group = &groups.list_for_user("first").unwrap()[0];
+        assert_eq!(
+            (group.name.as_str(), group.owner.as_str()),
+            ("Summer trip", "first")
+        );
+        groups.remove_member("first", &id, "second").unwrap();
+        assert!(groups.require_member("second", &id).is_err());
+        groups.remove_member("first", &id, "first").unwrap();
+        assert!(groups.list_for_user("first").unwrap().is_empty());
+        assert!(groups.members(&id).unwrap().is_empty());
+    }
 
     #[test]
     fn create_lists_members_and_rejects_partial_unknown_groups() {

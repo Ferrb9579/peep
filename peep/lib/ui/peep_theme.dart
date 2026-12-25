@@ -124,6 +124,10 @@ ThemeData buildPeepTheme([
   final raised = dark ? const Color(0xff1f2126) : Colors.white;
   final base = ThemeData(
     useMaterial3: true,
+    // Desktops would otherwise shrink buttons but not text fields, so that
+    // neither their sizes nor their centres match.
+    visualDensity: VisualDensity.standard,
+    materialTapTargetSize: MaterialTapTargetSize.padded,
     fontFamily: 'Figtree',
     colorScheme:
         ColorScheme.fromSeed(

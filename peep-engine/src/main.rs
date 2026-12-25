@@ -14,6 +14,7 @@ use tokio::{
 
 mod api;
 mod auth;
+mod blocks;
 mod conference;
 mod db;
 mod groups;
@@ -27,6 +28,7 @@ mod sfu;
 mod websocket;
 
 use auth::AuthStore;
+use blocks::BlockStore;
 use conference::ConferenceStore;
 use db::Database;
 use groups::GroupStore;
@@ -52,6 +54,7 @@ pub struct AppState {
     keys: KeyStore,
     limits: Arc<RateLimiter>,
     mailbox: MailboxStore,
+    blocks: BlockStore,
     schedule: ScheduleStore,
     sfu: SfuServer,
     /// Read the client address from X-Forwarded-For. Only safe behind a proxy.
@@ -77,7 +80,8 @@ impl AppState {
             keys: KeyStore::new(database.clone()),
             limits: Arc::default(),
             mailbox: MailboxStore::new(database.clone()),
-            schedule: ScheduleStore::new(database),
+            schedule: ScheduleStore::new(database.clone()),
+            blocks: BlockStore::new(database),
             sfu: SfuServer::new(track_ready_tx)?,
             trust_proxy: std::env::var("PEEP_TRUST_PROXY").as_deref() == Ok("1"),
         })

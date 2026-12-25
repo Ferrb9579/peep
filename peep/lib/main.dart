@@ -12,6 +12,7 @@ import 'peer.dart';
 import 'ui/account_screen.dart';
 import 'ui/call_screen.dart';
 import 'ui/conversation_screen.dart';
+import 'ui/interaction_feedback.dart';
 import 'ui/media_settings_sheet.dart';
 import 'ui/messenger_home.dart';
 import 'ui/peep_theme.dart';
@@ -188,9 +189,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
 
   void _showNotice(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    showPeepFeedback(context, message);
   }
 
   void _openFromNotification(String contact) {
