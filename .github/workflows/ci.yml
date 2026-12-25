@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: peep-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            peep-engine/target
+          key: engine-${{ runner.os }}-${{ hashFiles('peep-engine/Cargo.lock') }}
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            peep-engine/target
+          key: engine-client-${{ runner.os }}-${{ hashFiles('peep-engine/Cargo.lock') }}
+      # The client's protocol tests run against the real engine.
+      - run: cargo build --locked
+        working-directory: peep-engine
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.9
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+        working-directory: peep
+      - run: dart format --output=none --set-exit-if-changed lib test tool
+        working-directory: peep
+      - run: flutter analyze
+        working-directory: peep
+      - run: flutter test
+        working-directory: peep
+      - run: flutter build web --release
+        working-directory: peep
