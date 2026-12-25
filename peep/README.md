@@ -1,9 +1,9 @@
 # Peep
 
 Peep is a Flutter messaging and calling application with a Rust signaling and
-media server. It supports username-based accounts, direct and group conversations,
-encrypted audio/video attachments, calls, screen sharing, and Android notifications
-with inline replies.
+media server. It supports username-based accounts, direct and group conversations
+with post-quantum end-to-end encryption, encrypted audio/video attachments, calls,
+screen sharing, and Android notifications with inline replies.
 
 ## Run locally
 
@@ -29,10 +29,14 @@ flutter run --dart-define=PEEP_SIGNALING_URL=wss://your-server.example/ws
 ```
 
 Create two accounts, then start a conversation using the other account's username.
-Direct messages travel over an encrypted WebRTC data channel. After the two clients
-establish a conversation key, the engine can hold encrypted messages while a peer
-is offline. Group messages travel as encrypted WebSocket broadcasts, and group
-calls use the engine's SFU. Android release notification connections require WSS.
+Direct messages travel over an encrypted WebRTC data channel when both people have
+the chat open, and otherwise wait, encrypted, on the engine for up to 30 days. A
+first message can be sent to someone who is offline. Group messages wait for every
+member in the same way, and group calls use the engine's SFU. Android release
+notification connections require WSS.
+
+You stay signed in between launches. **Settings** has sign-out, password change
+(which signs out other devices) and light/dark appearance.
 
 Audio/video attachments are limited to 8 MiB. Empty or unsupported files are
 rejected before sending, and received chunks are bounded and validated before
@@ -40,7 +44,53 @@ playback.
 
 The engine listens on `127.0.0.1:8787` by default (`PEEP_ENGINE_ADDR` overrides this).
 Its SQLite path defaults to `peep-mailboxes.sqlite3`; use `PEEP_DB_PATH` or
-`PEEP_MAILBOX_PATH` to choose another database.
+`PEEP_MAILBOX_PATH` to choose another database. Existing databases are upgraded on
+start. Other engine settings:
+
+| Variable | Purpose |
+| --- | --- |
+| `PEEP_TRUST_PROXY=1` | Rate-limit by `X-Forwarded-For`. Only set it behind a proxy that overwrites that header. |
+| `PEEP_STUN_URLS` | Comma-separated STUN servers for group calls; empty disables them. |
+
+The engine speaks plain HTTP and WebSocket: put a TLS-terminating proxy in front of
+it for anything but local use. `GET /health` reports whether it is running.
+
+The client accepts `--dart-define` values `PEEP_STUN_URLS`, `PEEP_TURN_URL`,
+`PEEP_TURN_USERNAME` and `PEEP_TURN_CREDENTIAL`. Without a TURN server, direct calls
+can fail between two restrictive networks; messages still arrive through the engine.
+
+## Encryption
+
+Each device holds an identity key pair for X25519 and ML-KEM-768 (FIPS 203); the
+engine only stores the public halves. Session keys mix an ephemeral X25519 exchange,
+a static X25519 exchange that authenticates the sender, and an ML-KEM-768
+encapsulation, through HKDF-SHA-256. An attacker who records traffic today must
+break both X25519 and ML-KEM to read it later. Payloads use AES-256-GCM. A group's
+key is sealed the same way for each member.
+
+The first key seen for a contact is trusted. If it changes, messages pause until
+you review and accept the new one. Tap the lock in a chat to compare **safety
+numbers** and mark a contact as verified.
+
+What this does not do:
+
+- There is no per-message ratchet. Someone who extracts the keys from a device can
+  read messages sent under them, including recorded ones.
+- Authentication relies on X25519, so it is not post-quantum. An attacker would
+  need a quantum computer at the time of the conversation, not afterwards.
+- Direct call media uses WebRTC's DTLS-SRTP between the two devices, with its
+  fingerprints authenticated by the encrypted chat. That key exchange is classical.
+- Group call audio and video is decrypted and forwarded by the engine's SFU, so
+  whoever runs the server could access it.
+- The engine sees who talks to whom, when, and how much.
+- One device per account: signing in on another device replaces the key, and that
+  device cannot read earlier messages.
+- The ML-KEM code is a pure Dart package that has not been independently audited.
+  `test/crypto_test.dart` checks it against vectors from another implementation.
+
+Versions before this protocol used a different, incompatible key exchange. Both
+people need to update, and messages still waiting in the old format cannot be read.
+A group from an older version gets a new key when its owner next opens Peep.
 
 ## Everyday controls
 
@@ -56,6 +106,8 @@ Its SQLite path defaults to `peep-mailboxes.sqlite3`; use `PEEP_DB_PATH` or
 - **Search messages** filters the open conversation by text, attachment name,
   or sender. **Ctrl/Cmd+F** opens it and **Escape** closes it. Closing search
   restores your previous reading position.
+- Sent messages show whether they are waiting, sent, delivered or read, and the
+  chat shows when the other person is typing.
 - Each message's menu offers **Copy message** and **Quote in reply**. Quotes
   become plain text in the composer and preserve the existing draft.
 - **Ctrl/Cmd+K** focuses inbox search. **Escape** clears it; **Reset filters**
@@ -116,8 +168,13 @@ rather than editing codec lists in SDP.
 
 ## Code organization
 
-- `lib/main.dart`: application state and coordination of authentication, chats,
-  persistence, notifications, and calls.
+- `lib/main.dart`: chooses the screen to show and owns the text fields.
+- `lib/app/`: the controller for the session, open conversation and calls, plus
+  remembered preferences.
+- `lib/crypto/`: identities, key exchange, sessions, and contact trust.
+- `lib/messaging/`: platform-independent messaging: queueing, delivery, receipts,
+  attachments, group keys, and reconnection.
+- `lib/services/peep_api.dart`: the engine's HTTP API.
 - `lib/peer.dart`: the conditional export selecting native, web, or stub transport.
 - `lib/ui/`: account, inbox, conversation, call, and media-settings screens, plus
   the shared theme, branding, and avatars. Screens communicate through callbacks.
@@ -126,7 +183,8 @@ rather than editing codec lists in SDP.
 - `lib/models/conversation_id.dart`: canonical direct-conversation identifiers.
 - `lib/models/call_session.dart`: call outcomes, direction, and duration tracking.
 - `lib/storage/`: secure local message-history storage.
-- `../peep-engine/src/`: account/group/key/mailbox/conference stores and SFU.
+- `../peep-engine/src/`: HTTP and WebSocket front end, stores for accounts, groups,
+  keys and mailboxes, and the SFU.
 - `android/app/src/main/kotlin/`: notifications, inline replies, and screen sharing.
 
 Keep native, web, and stub APIs aligned when changing platform-facing features.
@@ -136,13 +194,15 @@ imports. Do not put sample conversations into the production application.
 ## Verify changes
 
 ```sh
+(cd ../peep-engine && cargo test && cargo build)
 flutter analyze
 flutter test
 flutter build web --release
 flutter build apk --debug
 ```
 
-Tests cover encryption, inbox navigation/search, group-creation errors, account
+`test/engine_test.dart` runs two real clients against the engine binary built above
+and is skipped if it is missing. Other tests cover encryption, inbox navigation/search, group-creation errors, account
 validation, call participants, the composer, media presets, codec fallbacks, and
 preservation of negotiated sender parameters.
 

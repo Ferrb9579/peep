@@ -18,6 +18,8 @@ class ConversationHeader extends StatelessWidget {
     required this.onStartCall,
     required this.onMediaSettings,
     this.canCall = true,
+    this.verified = false,
+    this.onSecurity,
   });
   final String room;
   final String peer;
@@ -26,6 +28,12 @@ class ConversationHeader extends StatelessWidget {
   final bool encryptionReady;
   final bool canReconnect;
   final bool canCall;
+
+  /// Whether the user compared safety numbers with this contact.
+  final bool verified;
+
+  /// Opens encryption details; null where there is no single contact.
+  final VoidCallback? onSecurity;
   final VoidCallback onBack;
   final VoidCallback onReconnect;
   final VoidCallback onStartCall;
@@ -33,9 +41,9 @@ class ConversationHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.fromLTRB(12, 18, 12, 18),
-    decoration: const BoxDecoration(
-      color: Colors.white,
-      border: Border(bottom: BorderSide(color: PeepColors.border)),
+    decoration: BoxDecoration(
+      color: context.peep.surface,
+      border: Border(bottom: BorderSide(color: context.peep.border)),
     ),
     child: Row(
       children: [
@@ -72,22 +80,26 @@ class ConversationHeader extends StatelessWidget {
                       style: TextStyle(color: statusColor, fontSize: 11),
                     ),
                   ),
-                  const SizedBox(width: 7),
-                  Tooltip(
-                    message: encryptionReady
-                        ? 'End-to-end encryption is ready'
-                        : 'Preparing encryption',
-                    child: Icon(
-                      encryptionReady
-                          ? Icons.lock_outline_rounded
-                          : Icons.lock_clock_outlined,
-                      color: PeepColors.muted,
-                      size: 12,
-                    ),
-                  ),
                 ],
               ),
             ],
+          ),
+        ),
+        IconButton(
+          tooltip: !encryptionReady
+              ? 'Preparing encryption'
+              : verified
+              ? 'Verified · encryption details'
+              : 'Encryption details',
+          onPressed: onSecurity,
+          icon: Icon(
+            !encryptionReady
+                ? Icons.lock_clock_outlined
+                : verified
+                ? Icons.verified_user_outlined
+                : Icons.lock_outline_rounded,
+            size: 20,
+            color: verified ? context.peep.accent : context.peep.muted,
           ),
         ),
         if (canReconnect)
@@ -105,8 +117,8 @@ class ConversationHeader extends StatelessWidget {
           tooltip: canCall ? 'Start call' : 'Connect to start a call',
           onPressed: canCall ? onStartCall : null,
           style: IconButton.styleFrom(
-            backgroundColor: PeepColors.primarySoft,
-            foregroundColor: PeepColors.primary,
+            backgroundColor: context.peep.primarySoft,
+            foregroundColor: context.peep.accent,
           ),
           icon: const Icon(Icons.call_outlined, size: 20),
         ),
@@ -130,8 +142,8 @@ class _RoundActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final background = emphasized ? PeepColors.primary : PeepColors.canvas;
-    final foreground = emphasized ? Colors.white : PeepColors.muted;
+    final background = emphasized ? PeepColors.primary : context.peep.canvas;
+    final foreground = emphasized ? Colors.white : context.peep.muted;
     return PeepPress(
       enabled: onPressed != null,
       child: IconButton(
@@ -140,8 +152,8 @@ class _RoundActionButton extends StatelessWidget {
         style: IconButton.styleFrom(
           backgroundColor: background,
           foregroundColor: foreground,
-          disabledBackgroundColor: const Color(0xfff2f4f7),
-          disabledForegroundColor: PeepColors.subtle,
+          disabledBackgroundColor: context.peep.canvas,
+          disabledForegroundColor: context.peep.subtle,
         ),
         icon: AnimatedSwitcher(
           duration: peepMotion(context),
@@ -164,6 +176,9 @@ class ConversationPanel extends StatefulWidget {
     required this.onSend,
     required this.onAttach,
     this.attachmentBusy = false,
+    this.typingUser,
+    this.queueNotice,
+    this.banner,
   });
 
   final List<ChatMessage> messages;
@@ -171,6 +186,15 @@ class ConversationPanel extends StatefulWidget {
   final TextEditingController messageController;
   final bool canType, canSend, canAttach, attachmentBusy;
   final VoidCallback onSend, onAttach;
+
+  /// Who is typing, if anyone.
+  final String? typingUser;
+
+  /// Explains why messages are being queued, when it isn't the connection.
+  final String? queueNotice;
+
+  /// Shown above the messages.
+  final Widget? banner;
 
   @override
   State<ConversationPanel> createState() => _ConversationPanelState();
@@ -345,10 +369,10 @@ class _ConversationPanelState extends State<ConversationPanel> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.search_off_rounded,
                       size: 32,
-                      color: PeepColors.muted,
+                      color: context.peep.muted,
                     ),
                     const SizedBox(height: 12),
                     const Text('No matching messages'),
@@ -377,8 +401,8 @@ class _ConversationPanelState extends State<ConversationPanel> {
                 padding: const EdgeInsets.only(top: 4, bottom: 20),
                 child: Text(
                   _dateLabel(context, message.sentAt),
-                  style: const TextStyle(
-                    color: PeepColors.muted,
+                  style: TextStyle(
+                    color: context.peep.muted,
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
                   ),
@@ -430,23 +454,26 @@ class _ConversationPanelState extends State<ConversationPanel> {
       child: Focus(
         autofocus: true,
         child: Container(
-          color: PeepColors.canvas,
+          color: context.peep.canvas,
           child: Column(
             children: [
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.lock_outline_rounded,
                       size: 13,
-                      color: PeepColors.muted,
+                      color: context.peep.muted,
                     ),
                     const SizedBox(width: 6),
-                    const Expanded(
+                    Expanded(
                       child: Text(
                         'Messages are end-to-end encrypted',
-                        style: TextStyle(fontSize: 10, color: PeepColors.muted),
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: context.peep.muted,
+                        ),
                       ),
                     ),
                     IconButton(
@@ -489,15 +516,16 @@ class _ConversationPanelState extends State<ConversationPanel> {
                         liveRegion: true,
                         child: Text(
                           '${visible.length} ${visible.length == 1 ? 'message' : 'messages'}${query.isEmpty ? '' : ' found'}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
-                            color: PeepColors.muted,
+                            color: context.peep.muted,
                           ),
                         ),
                       ),
                     ],
                   ),
                 ),
+              ?widget.banner,
               Expanded(
                 child: Stack(
                   children: [
@@ -528,6 +556,23 @@ class _ConversationPanelState extends State<ConversationPanel> {
                   ],
                 ),
               ),
+              if (widget.typingUser != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        '${widget.typingUser} is typing…',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: context.peep.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (!widget.canSend)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -537,19 +582,21 @@ class _ConversationPanelState extends State<ConversationPanel> {
                   child: Semantics(
                     liveRegion: true,
                     child: Text(
-                      widget.canType
+                      widget.queueNotice != null
+                          ? widget.queueNotice!
+                          : widget.canType
                           ? 'Waiting for connection · messages will be queued'
                           : 'Connect to start messaging',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: PeepColors.warning,
+                        color: context.peep.warning,
                       ),
                     ),
                   ),
                 ),
               const Divider(height: 1),
               ColoredBox(
-                color: Colors.white,
+                color: context.peep.surface,
                 child: Padding(
                   padding: const EdgeInsets.all(12),
                   child: Column(
@@ -618,13 +665,13 @@ class _ConversationPanelState extends State<ConversationPanel> {
                         ],
                       ),
                       if (_desktop)
-                        const Padding(
+                        Padding(
                           padding: EdgeInsets.only(top: 6),
                           child: Text(
                             'Enter to send · Shift + Enter for a new line',
                             style: TextStyle(
                               fontSize: 10,
-                              color: PeepColors.muted,
+                              color: context.peep.muted,
                             ),
                           ),
                         ),
@@ -654,13 +701,13 @@ class _ConversationEmptyState extends StatelessWidget {
             Container(
               width: 64,
               height: 64,
-              decoration: const BoxDecoration(
-                color: PeepColors.primarySoft,
+              decoration: BoxDecoration(
+                color: context.peep.primarySoft,
                 shape: BoxShape.circle,
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.waving_hand_rounded,
-                color: PeepColors.primary,
+                color: context.peep.accent,
                 size: 28,
               ),
             ),
@@ -672,7 +719,7 @@ class _ConversationEmptyState extends StatelessWidget {
               textAlign: TextAlign.center,
               style: Theme.of(
                 context,
-              ).textTheme.bodyMedium?.copyWith(color: PeepColors.muted),
+              ).textTheme.bodyMedium?.copyWith(color: context.peep.muted),
             ),
           ],
         ),
@@ -713,7 +760,7 @@ class _MessageBubble extends StatelessWidget {
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.fromLTRB(14, 10, 12, 8),
           decoration: BoxDecoration(
-            color: local ? PeepColors.primary : Colors.white,
+            color: local ? PeepColors.primary : context.peep.surface,
             borderRadius: radius,
           ),
           child: Column(
@@ -723,8 +770,8 @@ class _MessageBubble extends StatelessWidget {
               if (!local && message.sender?.isNotEmpty == true) ...[
                 Text(
                   message.sender!,
-                  style: const TextStyle(
-                    color: PeepColors.primary,
+                  style: TextStyle(
+                    color: context.peep.accent,
                     fontWeight: FontWeight.w800,
                     fontSize: 11,
                   ),
@@ -732,12 +779,19 @@ class _MessageBubble extends StatelessWidget {
                 const SizedBox(height: 3),
               ],
               if (attachment == null)
-                SelectableText(
-                  message.text,
-                  style: TextStyle(
-                    color: local ? Colors.white : PeepColors.ink,
-                    fontSize: 14,
-                    height: 1.4,
+                // On the web, SelectableText exposes an empty field to screen
+                // readers, so the text is provided explicitly.
+                Semantics(
+                  container: true,
+                  label: message.text,
+                  excludeSemantics: true,
+                  child: SelectableText(
+                    message.text,
+                    style: TextStyle(
+                      color: local ? Colors.white : context.peep.ink,
+                      fontSize: 14,
+                      height: 1.4,
+                    ),
                   ),
                 )
               else
@@ -752,7 +806,7 @@ class _MessageBubble extends StatelessWidget {
                     icon: Icon(
                       Icons.more_horiz_rounded,
                       size: 16,
-                      color: local ? Colors.white70 : PeepColors.muted,
+                      color: local ? Colors.white70 : context.peep.muted,
                     ),
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
@@ -801,17 +855,46 @@ class _MessageBubble extends StatelessWidget {
                       style: TextStyle(
                         color: local
                             ? Colors.white.withValues(alpha: 0.72)
-                            : PeepColors.subtle,
-                        fontSize: 9,
+                            : context.peep.subtle,
+                        fontSize: 11,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
                   ),
+                  if (local && message.status != null) ...[
+                    const SizedBox(width: 5),
+                    _DeliveryMark(status: message.status!),
+                  ],
                 ],
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _DeliveryMark extends StatelessWidget {
+  const _DeliveryMark({required this.status});
+
+  final MessageStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, label) = switch (status) {
+      MessageStatus.sending => (Icons.schedule_rounded, 'Waiting to send'),
+      MessageStatus.sent => (Icons.done_rounded, 'Sent'),
+      MessageStatus.delivered => (Icons.done_all_rounded, 'Delivered'),
+      MessageStatus.read => (Icons.done_all_rounded, 'Read'),
+    };
+    return Tooltip(
+      message: label,
+      child: Icon(
+        icon,
+        size: 14,
+        semanticLabel: label,
+        color: status == MessageStatus.read ? PeepColors.mint : Colors.white70,
       ),
     );
   }
@@ -825,7 +908,7 @@ class _AttachmentBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textColor = isLocal ? Colors.white : const Color(0xff111827);
+    final textColor = isLocal ? Colors.white : context.peep.ink;
     final mediaHeight = attachment.isVideo ? 220.0 : 48.0;
 
     return Column(

@@ -59,6 +59,10 @@ class MessengerHome extends StatefulWidget {
     required this.onSignOut,
     required this.logs,
     required this.onMediaSettings,
+    this.themeMode = ThemeMode.system,
+    this.onThemeMode,
+    this.onChangePassword,
+    this.onServerChanged,
   });
 
   final TextEditingController signalingController;
@@ -79,16 +83,21 @@ class MessengerHome extends StatefulWidget {
   final VoidCallback onSignOut;
   final List<String> logs;
   final VoidCallback onMediaSettings;
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode>? onThemeMode;
+
+  /// Returns a problem to show in the form, or null once changed.
+  final Future<String?> Function(String current, String replacement)?
+  onChangePassword;
+
+  /// Called after the user saved a different server address.
+  final VoidCallback? onServerChanged;
 
   @override
   State<MessengerHome> createState() => _MessengerHomeState();
 }
 
 class _MessengerHomeState extends State<MessengerHome> {
-  static const _primary = PeepColors.primary;
-  static const _ink = PeepColors.ink;
-  static const _muted = PeepColors.muted;
-  static const _border = PeepColors.border;
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode(debugLabel: 'Search conversations');
   bool _refreshing = false;
@@ -147,11 +156,22 @@ class _MessengerHomeState extends State<MessengerHome> {
     );
   }
 
-  void _showConnectionSettings() {
-    showDialog<void>(
+  Future<void> _showConnectionSettings() async {
+    final before = widget.signalingController.text;
+    await showDialog<void>(
       context: context,
       builder: (_) =>
           _ConnectionSettingsDialog(controller: widget.signalingController),
+    );
+    if (mounted && widget.signalingController.text != before) {
+      widget.onServerChanged?.call();
+    }
+  }
+
+  void _showChangePassword() {
+    showDialog<void>(
+      context: context,
+      builder: (_) => ChangePasswordDialog(onSubmit: widget.onChangePassword!),
     );
   }
 
@@ -221,16 +241,16 @@ class _MessengerHomeState extends State<MessengerHome> {
               _matchesSearch(entry.contactUsername, entry.lastText),
         )
         .toList(growable: false);
-    final groups = _unreadOnly
-        ? const <GroupSummary>[]
-        : sourceGroups
-              .where(
-                (group) => _matchesSearch(
-                  group.name,
-                  '${group.members.length} members encrypted group',
-                ),
-              )
-              .toList(growable: false);
+    final groups = sourceGroups
+        .where(
+          (group) =>
+              (!_unreadOnly || group.unreadCount > 0) &&
+              _matchesSearch(
+                group.name,
+                '${group.members.length} members encrypted group',
+              ),
+        )
+        .toList(growable: false);
     final empty = entries.isEmpty && groups.isEmpty;
     final hasSourceContent =
         sourceEntries.isNotEmpty || sourceGroups.isNotEmpty;
@@ -274,7 +294,10 @@ class _MessengerHomeState extends State<MessengerHome> {
                     textInputAction: TextInputAction.search,
                     decoration: InputDecoration(
                       hintText: 'Search or start a conversation',
-                      hintStyle: const TextStyle(fontSize: 13, color: _muted),
+                      hintStyle: TextStyle(
+                        fontSize: 13,
+                        color: context.peep.muted,
+                      ),
                       prefixIcon: const Icon(Icons.search_rounded, size: 21),
                       suffixIcon: _searchQuery.isEmpty
                           ? null
@@ -283,7 +306,7 @@ class _MessengerHomeState extends State<MessengerHome> {
                               onPressed: _clearSearch,
                               icon: const Icon(Icons.close_rounded),
                             ),
-                      fillColor: Colors.white,
+                      fillColor: context.peep.surface,
                     ),
                   ),
                   const SizedBox(height: 18),
@@ -320,10 +343,10 @@ class _MessengerHomeState extends State<MessengerHome> {
                                   strokeWidth: 2,
                                 ),
                               )
-                            : const Icon(
+                            : Icon(
                                 Icons.refresh_rounded,
                                 size: 20,
-                                color: _muted,
+                                color: context.peep.muted,
                               ),
                       ),
                     ],
@@ -385,17 +408,17 @@ class _MessengerHomeState extends State<MessengerHome> {
       children: [
         Text(
           label,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 10,
             letterSpacing: 1.4,
             fontWeight: FontWeight.w700,
-            color: _muted,
+            color: context.peep.muted,
           ),
         ),
         const SizedBox(width: 8),
         Text(
           '$count',
-          style: const TextStyle(fontSize: 11, color: PeepColors.subtle),
+          style: TextStyle(fontSize: 11, color: context.peep.subtle),
         ),
       ],
     ),
@@ -426,7 +449,7 @@ class _MessengerHomeState extends State<MessengerHome> {
             call.outgoing
                 ? Icons.call_made_rounded
                 : Icons.call_received_rounded,
-            color: _primary,
+            color: context.peep.accent,
           ),
         );
       },
@@ -452,7 +475,7 @@ class _MessengerHomeState extends State<MessengerHome> {
         margin: const EdgeInsets.only(bottom: 20),
         padding: const EdgeInsets.symmetric(vertical: 16),
         decoration: BoxDecoration(
-          color: Colors.white,
+          color: context.peep.surface,
           borderRadius: BorderRadius.circular(22),
         ),
         child: ListTile(
@@ -464,7 +487,7 @@ class _MessengerHomeState extends State<MessengerHome> {
           subtitle: Text(widget.session.email, overflow: TextOverflow.ellipsis),
         ),
       ),
-      const Padding(
+      Padding(
         padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
         child: Text(
           'PREFERENCES',
@@ -472,7 +495,7 @@ class _MessengerHomeState extends State<MessengerHome> {
             fontSize: 10,
             letterSpacing: 1.4,
             fontWeight: FontWeight.w700,
-            color: PeepColors.muted,
+            color: context.peep.muted,
           ),
         ),
       ),
@@ -489,9 +512,43 @@ class _MessengerHomeState extends State<MessengerHome> {
         title: 'Privacy',
         onTap: () => _showSettingsInfo(
           'Privacy',
-          'Messages, attachments, and group conversations are end-to-end encrypted.',
+          'Messages, attachments and group chats are end-to-end encrypted with '
+              'X25519 and post-quantum ML-KEM-768 keys that stay on this '
+              'device.\n\n'
+              'One-to-one calls are encrypted between the two devices. Group '
+              'call audio and video passes through your Peep server, which '
+              'could access it.\n\n'
+              'Open a chat and tap the lock to verify a contact.',
         ),
       ),
+      if (widget.onChangePassword != null)
+        _SettingsTile(
+          icon: Icons.password_rounded,
+          title: 'Change password',
+          onTap: _showChangePassword,
+        ),
+      if (widget.onThemeMode case final onThemeMode?)
+        ListTile(
+          leading: const Icon(Icons.contrast_rounded),
+          title: const Text('Appearance'),
+          trailing: DropdownButtonHideUnderline(
+            child: DropdownButton<ThemeMode>(
+              value: widget.themeMode,
+              borderRadius: BorderRadius.circular(14),
+              items: const [
+                DropdownMenuItem(
+                  value: ThemeMode.system,
+                  child: Text('Match device'),
+                ),
+                DropdownMenuItem(value: ThemeMode.light, child: Text('Light')),
+                DropdownMenuItem(value: ThemeMode.dark, child: Text('Dark')),
+              ],
+              onChanged: (mode) {
+                if (mode != null) onThemeMode(mode);
+              },
+            ),
+          ),
+        ),
       _SettingsTile(
         icon: Icons.tune_rounded,
         title: 'Call & media quality',
@@ -583,7 +640,10 @@ class _MessengerHomeState extends State<MessengerHome> {
                           const SizedBox(height: 6),
                           Text(
                             subtitles[_tabIndex],
-                            style: const TextStyle(fontSize: 13, color: _muted),
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: context.peep.muted,
+                            ),
                           ),
                         ],
                       ),
@@ -592,7 +652,10 @@ class _MessengerHomeState extends State<MessengerHome> {
                       IconButton.filled(
                         tooltip: 'New message',
                         onPressed: widget.connecting ? null : _showNewChat,
-                        style: IconButton.styleFrom(backgroundColor: _primary),
+                        style: IconButton.styleFrom(
+                          backgroundColor: PeepColors.primary,
+                          foregroundColor: Colors.white,
+                        ),
                         icon: const Icon(Icons.edit_outlined, size: 20),
                       ),
                     const SizedBox(width: 6),
@@ -618,11 +681,15 @@ class _MessengerHomeState extends State<MessengerHome> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.lock_outline_rounded, size: 13, color: _muted),
+                  Icon(
+                    Icons.lock_outline_rounded,
+                    size: 13,
+                    color: context.peep.muted,
+                  ),
                   SizedBox(width: 6),
                   Text(
                     'End-to-end encrypted',
-                    style: TextStyle(fontSize: 11, color: _muted),
+                    style: TextStyle(fontSize: 11, color: context.peep.muted),
                   ),
                 ],
               ),
@@ -643,7 +710,7 @@ class _MessengerHomeState extends State<MessengerHome> {
         child: Focus(
           autofocus: true,
           child: Material(
-            color: PeepColors.canvas,
+            color: context.peep.canvas,
             child: Row(
               children: [
                 if (wide) _sidebar(),
@@ -695,7 +762,7 @@ class _MessengerHomeState extends State<MessengerHome> {
 
   Widget _sidebar() => Container(
     width: 246,
-    color: PeepColors.navy,
+    color: context.peep.sidebar,
     padding: const EdgeInsets.fromLTRB(20, 32, 20, 24),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -757,9 +824,10 @@ class _MessengerHomeState extends State<MessengerHome> {
                           ),
                         ),
                         if (index == 0 &&
-                            widget.chatEntries.any(
-                              (e) => e.unreadCount > 0,
-                            )) ...[
+                            (widget.chatEntries.any((e) => e.unreadCount > 0) ||
+                                widget.groups.any(
+                                  (g) => g.unreadCount > 0,
+                                ))) ...[
                           const Spacer(),
                           const Icon(
                             Icons.circle,
@@ -998,6 +1066,105 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
   );
 }
 
+class ChangePasswordDialog extends StatefulWidget {
+  const ChangePasswordDialog({super.key, required this.onSubmit});
+
+  final Future<String?> Function(String current, String replacement) onSubmit;
+
+  @override
+  State<ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
+  final _form = GlobalKey<FormState>();
+  final _current = TextEditingController();
+  final _replacement = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _current.dispose();
+    _replacement.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy || !_form.currentState!.validate()) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final error = await widget.onSubmit(_current.text, _replacement.text);
+    if (!mounted) return;
+    if (error == null) {
+      showPeepFeedback(context, 'Password changed. Other devices signed out.');
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Change password'),
+    scrollable: true,
+    content: Form(
+      key: _form,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextFormField(
+            controller: _current,
+            autofocus: true,
+            obscureText: true,
+            enabled: !_busy,
+            textInputAction: TextInputAction.next,
+            autofillHints: const [AutofillHints.password],
+            validator: (value) =>
+                value == null || value.isEmpty ? 'Enter your password.' : null,
+            decoration: const InputDecoration(labelText: 'Current password'),
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _replacement,
+            obscureText: true,
+            enabled: !_busy,
+            textInputAction: TextInputAction.done,
+            onFieldSubmitted: (_) => _submit(),
+            autofillHints: const [AutofillHints.newPassword],
+            validator: (value) => value == null || value.length < 8
+                ? 'Use at least 8 characters.'
+                : null,
+            decoration: const InputDecoration(labelText: 'New password'),
+          ),
+          if (_error case final error?) ...[
+            const SizedBox(height: 12),
+            Semantics(
+              liveRegion: true,
+              child: Text(error, style: TextStyle(color: context.peep.danger)),
+            ),
+          ],
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: _busy ? null : () => Navigator.of(context).pop(),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed: _busy ? null : _submit,
+        child: Text(_busy ? 'Saving…' : 'Change'),
+      ),
+    ],
+  );
+}
+
 class _ConnectionSettingsDialog extends StatefulWidget {
   const _ConnectionSettingsDialog({required this.controller});
   final TextEditingController controller;
@@ -1092,12 +1259,10 @@ class _FilterPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Material(
-    color: selected ? _MessengerHomeState._primary : Colors.white,
+    color: selected ? PeepColors.primary : context.peep.surface,
     shape: StadiumBorder(
       side: BorderSide(
-        color: selected
-            ? _MessengerHomeState._primary
-            : _MessengerHomeState._border,
+        color: selected ? PeepColors.primary : context.peep.border,
       ),
     ),
     child: InkWell(
@@ -1112,7 +1277,7 @@ class _FilterPill extends StatelessWidget {
             child: Text(
               label,
               style: TextStyle(
-                color: selected ? Colors.white : _MessengerHomeState._ink,
+                color: selected ? Colors.white : context.peep.ink,
                 fontSize: 13,
                 fontWeight: FontWeight.w700,
               ),
@@ -1143,13 +1308,18 @@ class _ConversationTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final direct = entry != null;
+    final unreadGroup = group?.unreadCount ?? 0;
     final title = direct ? entry!.contactUsername : group!.name;
     final subtitle = direct
         ? entry!.lastText
+        : unreadGroup > 0
+        ? '$unreadGroup new encrypted ${unreadGroup == 1 ? 'message' : 'messages'}'
         : '${group!.members.length} members • Encrypted group';
-    final unread = direct ? entry!.unreadCount : 0;
+    final unread = direct ? entry!.unreadCount : group!.unreadCount;
     return Material(
-      color: unread > 0 ? Colors.white : Colors.white.withValues(alpha: .65),
+      color: unread > 0
+          ? context.peep.surface
+          : context.peep.surface.withValues(alpha: .65),
       borderRadius: BorderRadius.circular(18),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
@@ -1169,7 +1339,7 @@ class _ConversationTile extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: _MessengerHomeState._ink,
+                        color: context.peep.ink,
                         fontSize: 15,
                         fontWeight: unread > 0
                             ? FontWeight.w800
@@ -1181,10 +1351,7 @@ class _ConversationTile extends StatelessWidget {
                       subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: _MessengerHomeState._muted,
-                        fontSize: 13,
-                      ),
+                      style: TextStyle(color: context.peep.muted, fontSize: 13),
                     ),
                   ],
                 ),
@@ -1199,10 +1366,7 @@ class _ConversationTile extends StatelessWidget {
                       direct
                           ? entry!.displayTime ?? _compactTime(entry!.updatedAt)
                           : '',
-                      style: const TextStyle(
-                        color: _MessengerHomeState._muted,
-                        fontSize: 11,
-                      ),
+                      style: TextStyle(color: context.peep.muted, fontSize: 11),
                     ),
                     if (unread > 0) ...[
                       const SizedBox(height: 8),
@@ -1212,8 +1376,8 @@ class _ConversationTile extends StatelessWidget {
                         height: 22,
                         alignment: Alignment.center,
                         decoration: const BoxDecoration(
-                          color: _MessengerHomeState._primary,
-                          shape: BoxShape.circle,
+                          color: PeepColors.primary,
+                          borderRadius: BorderRadius.all(Radius.circular(11)),
                         ),
                         child: Text(
                           unread > 99 ? '99+' : '$unread',
@@ -1268,8 +1432,8 @@ class _MessengerEmpty extends StatelessWidget {
         children: [
           CircleAvatar(
             radius: 30,
-            backgroundColor: const Color(0xffeaf1ff),
-            foregroundColor: _MessengerHomeState._primary,
+            backgroundColor: context.peep.primarySoft,
+            foregroundColor: context.peep.accent,
             child: Icon(icon, size: 28),
           ),
           const SizedBox(height: 16),
@@ -1281,7 +1445,7 @@ class _MessengerEmpty extends StatelessWidget {
           Text(
             message,
             textAlign: TextAlign.center,
-            style: const TextStyle(color: _MessengerHomeState._muted),
+            style: TextStyle(color: context.peep.muted),
           ),
           if (actionLabel != null && onAction != null) ...[
             const SizedBox(height: 20),
@@ -1310,10 +1474,10 @@ class _SettingsTile extends StatelessWidget {
   final bool destructive;
   @override
   Widget build(BuildContext context) => ListTile(
-    leading: Icon(icon, color: destructive ? Colors.red : null),
+    leading: Icon(icon, color: destructive ? context.peep.danger : null),
     title: Text(
       title,
-      style: TextStyle(color: destructive ? Colors.red : null),
+      style: TextStyle(color: destructive ? context.peep.danger : null),
     ),
     trailing: const Icon(Icons.chevron_right),
     onTap: onTap,

@@ -233,7 +233,7 @@ class _GalleryState extends State<_Gallery> {
           children: [
             Container(
               height: 38,
-              color: PeepColors.primarySoft,
+              color: context.peep.primarySoft,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 children: [

@@ -21,10 +21,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.net.URI
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -33,8 +33,8 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Keeps one authenticated, metadata-only socket alive while the account is
- * signed in. Message ciphertext is never delivered to this service; it only
- * refreshes the encrypted mailbox summary and displays a system notification.
+ * signed in. When a message arrives it fetches the newest ciphertext, decrypts
+ * a preview with a session key the app cached, and shows a notification.
  */
 class MessageNotificationService : Service() {
     companion object {
@@ -59,14 +59,43 @@ class MessageNotificationService : Service() {
         private const val SOCKET_URL_KEY = "socket_url"
         private const val AUTH_TOKEN_KEY = "auth_token"
         private const val USERNAME_KEY = "username"
-        private const val CONVERSATION_KEY_PREFIX = "conversation_key:"
+        private const val SESSION_KEYS_PREFIX = "session_keys:"
+        private const val MAX_SESSION_KEYS = 8
 
-        fun cacheConversationKey(context: Context, contact: String, key: String) {
-            if (contact.isBlank() || key.isBlank()) return
-            securePreferences(context).edit()
-                .putString("$CONVERSATION_KEY_PREFIX${contact.lowercase()}", key)
+        /**
+         * Remembers a session key for previews. Only the one marked current,
+         * which the contact has confirmed, is used to encrypt replies.
+         */
+        @Synchronized
+        fun cacheConversationKey(
+            context: Context,
+            contact: String,
+            kid: String,
+            key: String,
+            confirmed: Boolean,
+        ) {
+            val preferences = securePreferences(context)
+            val stored = readSessionKeys(preferences, contact)
+            val previous = stored.optJSONObject("keys") ?: JSONObject()
+            val keys = JSONObject()
+            val kept = previous.keys().asSequence().filter { it != kid }.toList()
+            for (id in kept.takeLast(MAX_SESSION_KEYS - 1)) keys.put(id, previous.getString(id))
+            keys.put(kid, key)
+            val current = if (confirmed) kid else stored.optString("current")
+            preferences.edit()
+                .putString(
+                    "$SESSION_KEYS_PREFIX${contact.lowercase()}",
+                    JSONObject().put("keys", keys).put("current", current).toString(),
+                )
                 .apply()
         }
+
+        private fun readSessionKeys(preferences: SharedPreferences, contact: String): JSONObject =
+            runCatching {
+                JSONObject(
+                    preferences.getString("$SESSION_KEYS_PREFIX${contact.lowercase()}", null).orEmpty(),
+                )
+            }.getOrDefault(JSONObject())
 
         private fun securePreferences(context: Context): SharedPreferences {
             val key = MasterKey.Builder(context.applicationContext)
@@ -92,6 +121,7 @@ class MessageNotificationService : Service() {
     private var username: String? = null
     private var shouldRun = false
     private var reconnectAttempt = 0
+    private val handler by lazy { android.os.Handler(mainLooper) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -151,6 +181,7 @@ class MessageNotificationService : Service() {
 
     override fun onDestroy() {
         shouldRun = false
+        handler.removeCallbacksAndMessages(null)
         socket?.close(1000, "Service stopped")
         client.dispatcher.executorService.shutdown()
         super.onDestroy()
@@ -158,7 +189,10 @@ class MessageNotificationService : Service() {
 
     private fun connect() {
         val url = socketUrl ?: return
-        socket?.cancel()
+        handler.removeCallbacksAndMessages(null)
+        val replaced = socket
+        socket = null
+        replaced?.cancel()
         socket = client.newWebSocket(
             Request.Builder().url(url).build(),
             object : WebSocketListener() {
@@ -178,11 +212,20 @@ class MessageNotificationService : Service() {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (webSocket !== socket) return
                     Log.w(LOG_TAG, "Notification socket disconnected.", t)
+                    if (response?.code == 401) {
+                        // The session ended elsewhere; retrying cannot help.
+                        shouldRun = false
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        return
+                    }
                     scheduleReconnect()
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (webSocket !== socket) return
                     Log.d(LOG_TAG, "Notification socket closed: $code")
                     scheduleReconnect()
                 }
@@ -194,14 +237,14 @@ class MessageNotificationService : Service() {
         if (!shouldRun) return
         val delay = minOf(60_000L, 1_000L shl reconnectAttempt.coerceAtMost(5))
         reconnectAttempt += 1
-        android.os.Handler(mainLooper).postDelayed({
+        handler.postDelayed({
             if (shouldRun) connect()
         }, delay)
     }
 
     private fun refreshMailbox(sender: String) {
         val token = authToken ?: return
-        val endpoint = mailboxEndpoint() ?: return
+        val endpoint = apiEndpoint("/api/mailbox/list") ?: return
         val body = JSONObject().put("token", token).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
         client.newCall(Request.Builder().url(endpoint).post(body).build()).enqueue(
@@ -235,15 +278,15 @@ class MessageNotificationService : Service() {
         )
     }
 
-    private fun mailboxEndpoint(): String? = runCatching {
+    private fun apiEndpoint(path: String): String? = runCatching {
         val source = URI(socketUrl)
         val scheme = if (source.scheme.equals("wss", ignoreCase = true)) "https" else "http"
-        URI(scheme, null, source.host, source.port, "/api/mailbox/list", null, null).toString()
+        URI(scheme, null, source.host, source.port, path, null, null).toString()
     }.getOrNull()
 
     private fun fetchMessagePreview(sender: String, unreadCount: Int) {
         val token = authToken ?: return
-        val endpoint = mailboxEndpoint()?.replace("/api/mailbox/list", "/api/mailbox/peek") ?: return
+        val endpoint = apiEndpoint("/api/mailbox/peek") ?: return
         val body = JSONObject().put("token", token).put("contact", sender).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
         client.newCall(Request.Builder().url(endpoint).post(body).build()).enqueue(
@@ -331,10 +374,13 @@ class MessageNotificationService : Service() {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .build()
         getSystemService(NotificationManager::class.java).notify(
-            FIRST_MESSAGE_NOTIFICATION_ID + (sender.hashCode() and 0x0fff),
+            messageNotificationId(sender),
             notification,
         )
     }
+
+    private fun messageNotificationId(contact: String) =
+        FIRST_MESSAGE_NOTIFICATION_ID + (contact.hashCode() and 0x0fff)
 
     private fun saveConfiguration() {
         val url = socketUrl ?: return
@@ -360,65 +406,102 @@ class MessageNotificationService : Service() {
     }
 
     private fun decryptMessagePreview(sender: String, payload: JSONObject): String? = runCatching {
-        val encodedKey = preferences().getString("$CONVERSATION_KEY_PREFIX${sender.lowercase()}", null)
+        val encodedKey = readSessionKeys(preferences(), sender)
+            .optJSONObject("keys")
+            ?.optString(payload.getString("kid"))
+            ?.takeIf { it.isNotEmpty() }
             ?: return null
-        val key = Base64.getDecoder().decode(encodedKey)
-        val iv = Base64.getDecoder().decode(payload.getString("iv"))
-        val ciphertext = Base64.getDecoder().decode(payload.getString("ciphertext"))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(Base64.getDecoder().decode(encodedKey), "AES"),
+            GCMParameterSpec(128, Base64.getDecoder().decode(payload.getString("iv"))),
+        )
+        val ciphertext = Base64.getDecoder().decode(payload.getString("ciphertext"))
         val plaintext = JSONObject(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
-        if (plaintext.optString("kind") == "chat") plaintext.optString("text").trim() else null
+        // Both people share the key, so the sender must be checked explicitly.
+        if (plaintext.optString("from") != sender) return null
+        when (plaintext.optString("kind")) {
+            "chat" -> plaintext.optString("text").trim()
+            "attachment-end" -> "Attachment: ${plaintext.optString("name")}"
+            else -> null
+        }
     }.getOrNull()
 
     private fun sendInlineReply(contact: String, text: String) {
-        val token = authToken ?: return
-        val url = socketUrl ?: return
-        val safeContact = contact.trim().lowercase()
-        val safeText = text.trim().take(4_000)
-        if (safeContact.isEmpty() || safeText.isEmpty()) return
-        val encodedKey = preferences().getString("$CONVERSATION_KEY_PREFIX$safeContact", null)
-        if (encodedKey.isNullOrBlank()) {
-            Log.w(LOG_TAG, "No conversation key available for inline reply.")
+        val recipient = contact.trim().lowercase()
+        val reply = text.trim().take(4_000)
+        if (recipient.isEmpty() || reply.isEmpty()) return
+        val body = runCatching { sealReply(recipient, reply) }
+            .onFailure { Log.w(LOG_TAG, "Could not encrypt inline reply.", it) }
+            .getOrNull()
+        val endpoint = apiEndpoint("/api/mailbox/store")
+        if (body == null || endpoint == null) {
+            replyNotSent(recipient)
             return
         }
-        val payload = runCatching {
-            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.ENCRYPT_MODE,
-                SecretKeySpec(Base64.getDecoder().decode(encodedKey), "AES"),
-                GCMParameterSpec(128, iv),
-            )
-            val plaintext = JSONObject().put("kind", "chat").put("text", safeText).toString()
-            JSONObject()
-                .put("kind", "e2ee")
-                .put("iv", Base64.getEncoder().encodeToString(iv))
-                .put("ciphertext", Base64.getEncoder().encodeToString(cipher.doFinal(plaintext.toByteArray())))
-        }.getOrElse {
-            Log.w(LOG_TAG, "Could not encrypt inline reply.", it)
-            return
-        }
-        val directUrl = runCatching {
-            url.toHttpUrl().newBuilder()
-                .query(null)
-                .addQueryParameter("token", token)
-                .addQueryParameter("contact", safeContact)
-                .build()
-        }.getOrElse {
-            Log.w(LOG_TAG, "Could not build inline reply connection.", it)
-            return
-        }
-        client.newWebSocket(Request.Builder().url(directUrl).build(), object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(JSONObject().put("type", "store").put("payload", payload).toString())
-                webSocket.close(1000, "Inline reply sent")
-                Log.d(LOG_TAG, "Inline reply stored for delivery.")
+        client.newCall(
+            Request.Builder().url(endpoint)
+                .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build(),
+        ).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                Log.w(LOG_TAG, "Inline reply failed.", e)
+                replyNotSent(recipient)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(LOG_TAG, "Inline reply failed.", t)
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                response.use {
+                    if (it.isSuccessful) {
+                        // Also clears the spinner Android shows on the reply field.
+                        getSystemService(NotificationManager::class.java)
+                            .cancel(messageNotificationId(recipient))
+                    } else {
+                        Log.w(LOG_TAG, "Inline reply returned ${it.code}.")
+                        replyNotSent(recipient)
+                    }
+                }
             }
         })
     }
+
+    /** Returns null when the app has to complete the key exchange first. */
+    private fun sealReply(recipient: String, text: String): JSONObject? {
+        val token = authToken ?: return null
+        val account = username ?: return null
+        val session = readSessionKeys(preferences(), recipient)
+        val kid = session.optString("current").takeIf { it.isNotEmpty() } ?: return null
+        val key = session.getJSONObject("keys").getString(kid)
+        val random = SecureRandom()
+        val iv = ByteArray(12).also(random::nextBytes)
+        val id = ByteArray(12).also(random::nextBytes)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(Base64.getDecoder().decode(key), "AES"),
+            GCMParameterSpec(128, iv),
+        )
+        val message = JSONObject()
+            .put("kind", "chat")
+            .put("id", Base64.getUrlEncoder().encodeToString(id))
+            .put("text", text)
+            .put("sentAt", Instant.now().toString())
+            .put("from", account)
+        val sealed = cipher.doFinal(message.toString().toByteArray())
+        return JSONObject()
+            .put("token", token)
+            .put("contact", recipient)
+            .put(
+                "payload",
+                JSONObject()
+                    .put("kind", "e2ee")
+                    .put("v", 2)
+                    .put("kid", kid)
+                    .put("iv", Base64.getEncoder().encodeToString(iv))
+                    .put("ciphertext", Base64.getEncoder().encodeToString(sealed)),
+            )
+    }
+
+    private fun replyNotSent(contact: String) =
+        showMessageNotification(contact, 1, "Your reply was not sent. Open Peep to reply.")
 }

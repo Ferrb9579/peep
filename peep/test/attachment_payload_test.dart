@@ -112,7 +112,7 @@ void main() {
       size: 1,
     );
     expect(
-      oversizedChunk.appendChunk('x' * (attachmentChunkChars + 1)),
+      oversizedChunk.appendChunk('x' * (maxAttachmentChunkChars + 1)),
       isFalse,
     );
   });

@@ -3,11 +3,15 @@ import 'dart:typed_data';
 
 import 'package:mime/mime.dart';
 
-// Attachments travel as 4 KiB encrypted messages. An 8 MiB file expands to
-// about 2,731 chunks, leaving room for ordinary messages under the signaling
-// mailbox's 5,000-message per-room retention limit.
 const int maxAttachmentBytes = 8 * 1024 * 1024;
+
+/// Piece size on a data channel, well below mobile SCTP message limits.
 const int attachmentChunkChars = 4 * 1024;
+
+/// Largest piece accepted, and the size used for the server mailbox. An 8 MiB
+/// file becomes about 340 stored messages, a small part of the mailbox's
+/// 5,000-message limit, and each fits a 64 KiB frame once encrypted.
+const int maxAttachmentChunkChars = 32 * 1024;
 
 String normalizeAttachmentMimeType(String mimeType) =>
     mimeType.split(';').first.trim().toLowerCase();
@@ -89,7 +93,9 @@ class IncomingAttachmentPayload {
     required this.name,
     required String mimeType,
     required this.size,
-  }) : mimeType = normalizeAttachmentMimeType(mimeType),
+    DateTime? sentAt,
+  }) : sentAt = sentAt ?? DateTime.now(),
+       mimeType = normalizeAttachmentMimeType(mimeType),
        _expectedLength = attachmentDataUrlLength(
          mimeType: normalizeAttachmentMimeType(mimeType),
          size: size,
@@ -100,12 +106,13 @@ class IncomingAttachmentPayload {
   final String name;
   final String mimeType;
   final int size;
+  final DateTime sentAt;
   final int _expectedLength;
   final StringBuffer _data = StringBuffer();
   int _receivedLength = 0;
 
   bool appendChunk(String chunk) {
-    if (chunk.isEmpty || chunk.length > attachmentChunkChars) return false;
+    if (chunk.isEmpty || chunk.length > maxAttachmentChunkChars) return false;
     if (_receivedLength + chunk.length > _expectedLength) return false;
     _data.write(chunk);
     _receivedLength += chunk.length;

@@ -133,7 +133,7 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
     padding: const EdgeInsets.only(top: 26, bottom: 16),
     child: Row(
       children: [
-        Icon(icon, size: 20, color: PeepColors.primary),
+        Icon(icon, size: 20, color: context.peep.accent),
         const SizedBox(width: 10),
         Flexible(
           child: Text(title, style: Theme.of(context).textTheme.titleMedium),
@@ -244,9 +244,9 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
                           _dirty
                               ? 'Unsaved changes'
                               : 'Your current preferences',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
-                            color: PeepColors.muted,
+                            color: context.peep.muted,
                           ),
                         ),
                       ),
@@ -260,8 +260,8 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
                     widget.inCall
                         ? 'Bitrate and frame-rate limits apply now. Screen resolution changes apply live in browsers; on other devices, share again to change capture size. Camera capture and codecs update when media starts again.'
                         : 'Choose how you sound and look. These preferences apply to direct and group calls on this device.',
-                    style: const TextStyle(
-                      color: PeepColors.muted,
+                    style: TextStyle(
+                      color: context.peep.muted,
                       fontSize: 13,
                       height: 1.6,
                     ),
@@ -350,10 +350,10 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
                     ),
                   ],
                   _heading('Screen sharing', Icons.screen_share_outlined),
-                  const Text(
+                  Text(
                     'Separate from your camera. Use 1 fps for slides or static text, and higher rates for scrolling or motion.',
                     style: TextStyle(
-                      color: PeepColors.muted,
+                      color: context.peep.muted,
                       fontSize: 13,
                       height: 1.5,
                     ),
@@ -495,11 +495,11 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
                       ),
                   ],
                   const SizedBox(height: 12),
-                  const Text(
+                  Text(
                     'Codec preferences keep compatible fallbacks. Actual quality depends on both devices, the group server, and available bandwidth. Capture and processing requests depend on device support.',
                     style: TextStyle(
                       fontSize: 12,
-                      color: PeepColors.muted,
+                      color: context.peep.muted,
                       height: 1.5,
                     ),
                   ),
@@ -515,7 +515,7 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
                         liveRegion: true,
                         child: Text(
                           _error!,
-                          style: const TextStyle(color: PeepColors.danger),
+                          style: TextStyle(color: context.peep.danger),
                         ),
                       ),
                     ),

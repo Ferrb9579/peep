@@ -81,11 +81,18 @@ class MainActivity : FlutterActivity() {
                 }
                 "cacheConversationKey" -> {
                     val contact = call.argument<String>("contact")
+                    val kid = call.argument<String>("kid")
                     val key = call.argument<String>("key")
-                    if (contact.isNullOrBlank() || key.isNullOrBlank()) {
+                    if (contact.isNullOrBlank() || kid.isNullOrBlank() || key.isNullOrBlank()) {
                         result.error("invalid_arguments", "A contact and conversation key are required.", null)
                     } else {
-                        MessageNotificationService.cacheConversationKey(this, contact, key)
+                        MessageNotificationService.cacheConversationKey(
+                            this,
+                            contact,
+                            kid,
+                            key,
+                            call.argument<Boolean>("confirmed") == true,
+                        )
                         result.success(null)
                     }
                 }

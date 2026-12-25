@@ -1,9 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:peep/peer.dart';
 import 'package:peep/ui/messenger_home.dart';
-import 'package:peep/webrtc_peer_stub.dart'
-    if (dart.library.io) 'package:peep/webrtc_peer_native.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

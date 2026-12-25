@@ -1,86 +1,158 @@
 import 'package:flutter/material.dart';
 
+/// Brand colors that look the same in light and dark mode.
 abstract final class PeepColors {
   static const primary = Color(0xff087f73);
-  static const primarySoft = Color(0xffe5f4ef);
-  static const ink = Color(0xff182c34);
-  static const muted = Color(0xff65767c);
-  static const subtle = Color(0xff829196);
-  static const border = Color(0xffe2e8e5);
-  static const canvas = Color(0xfff6f8f5);
   static const navy = Color(0xff142d34);
   static const mint = Color(0xffb8ecce);
-  static const success = Color(0xff087f73);
-  static const warning = Color(0xff9b641c);
   static const danger = Color(0xffba3e43);
 }
 
-ThemeData buildPeepTheme() {
+/// Colors that follow the current brightness, read through `context.peep`.
+class PeepPalette extends ThemeExtension<PeepPalette> {
+  const PeepPalette({
+    required this.accent,
+    required this.primarySoft,
+    required this.ink,
+    required this.muted,
+    required this.subtle,
+    required this.border,
+    required this.canvas,
+    required this.surface,
+    required this.sidebar,
+    required this.success,
+    required this.warning,
+    required this.danger,
+  });
+
+  static const light = PeepPalette(
+    accent: PeepColors.primary,
+    primarySoft: Color(0xffe5f4ef),
+    ink: Color(0xff182c34),
+    muted: Color(0xff5f7076),
+    subtle: Color(0xff6f7e83),
+    border: Color(0xffe2e8e5),
+    canvas: Color(0xfff6f8f5),
+    surface: Colors.white,
+    sidebar: PeepColors.navy,
+    success: Color(0xff087f73),
+    warning: Color(0xff8a5715),
+    danger: PeepColors.danger,
+  );
+
+  static const dark = PeepPalette(
+    accent: Color(0xff6fd6c5),
+    primarySoft: Color(0xff1d4a48),
+    ink: Color(0xffe6efed),
+    muted: Color(0xff9db1b4),
+    subtle: Color(0xff8a9fa3),
+    border: Color(0xff28424a),
+    canvas: Color(0xff0e1f25),
+    surface: Color(0xff172c33),
+    sidebar: Color(0xff0a181d),
+    success: Color(0xff6fd6c5),
+    warning: Color(0xfff0bd74),
+    danger: Color(0xffff9a9d),
+  );
+
+  /// Accent for text, icons and outlines. Filled shapes with white content
+  /// use [PeepColors.primary] in both modes.
+  final Color accent;
+  final Color primarySoft;
+  final Color ink;
+  final Color muted;
+  final Color subtle;
+  final Color border;
+  final Color canvas;
+  final Color surface;
+  final Color sidebar;
+  final Color success;
+  final Color warning;
+  final Color danger;
+
+  @override
+  PeepPalette copyWith() => this;
+
+  @override
+  PeepPalette lerp(PeepPalette? other, double t) =>
+      other == null || t < .5 ? this : other;
+}
+
+extension PeepPaletteContext on BuildContext {
+  PeepPalette get peep {
+    final theme = Theme.of(this);
+    return theme.extension<PeepPalette>() ??
+        (theme.brightness == Brightness.dark
+            ? PeepPalette.dark
+            : PeepPalette.light);
+  }
+}
+
+ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
+  final colors = brightness == Brightness.dark
+      ? PeepPalette.dark
+      : PeepPalette.light;
   final base = ThemeData(
     useMaterial3: true,
     colorScheme: ColorScheme.fromSeed(
       seedColor: PeepColors.primary,
-      primary: PeepColors.primary,
-      surface: Colors.white,
-      error: PeepColors.danger,
+      brightness: brightness,
+      primary: colors.accent,
+      onPrimary: brightness == Brightness.dark ? PeepColors.navy : Colors.white,
+      surface: colors.surface,
+      onSurface: colors.ink,
+      error: colors.danger,
     ),
   );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(16));
   return base.copyWith(
-    scaffoldBackgroundColor: PeepColors.canvas,
-    dividerColor: PeepColors.border,
+    extensions: [colors],
+    scaffoldBackgroundColor: colors.canvas,
+    dividerColor: colors.border,
     textTheme: base.textTheme
-        .apply(bodyColor: PeepColors.ink, displayColor: PeepColors.ink)
+        .apply(bodyColor: colors.ink, displayColor: colors.ink)
         .copyWith(
-          headlineLarge: const TextStyle(
+          headlineLarge: TextStyle(
             fontSize: 38,
             height: 1.15,
             fontWeight: FontWeight.w800,
             letterSpacing: -1.4,
-            color: PeepColors.ink,
+            color: colors.ink,
           ),
-          headlineSmall: const TextStyle(
+          headlineSmall: TextStyle(
             fontSize: 28,
             height: 1.2,
             fontWeight: FontWeight.w700,
             letterSpacing: -.8,
-            color: PeepColors.ink,
+            color: colors.ink,
           ),
-          titleLarge: const TextStyle(
+          titleLarge: TextStyle(
             fontSize: 20,
             fontWeight: FontWeight.w700,
             letterSpacing: -.3,
-            color: PeepColors.ink,
+            color: colors.ink,
           ),
-          bodyMedium: const TextStyle(
-            fontSize: 14,
-            height: 1.5,
-            color: PeepColors.ink,
-          ),
-          bodySmall: const TextStyle(
-            fontSize: 12,
-            height: 1.4,
-            color: PeepColors.muted,
-          ),
+          bodyMedium: TextStyle(fontSize: 14, height: 1.5, color: colors.ink),
+          bodySmall: TextStyle(fontSize: 12, height: 1.4, color: colors.muted),
         ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: PeepColors.canvas,
+      fillColor: colors.canvas,
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: PeepColors.border),
+        borderSide: BorderSide(color: colors.border),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: PeepColors.border),
+        borderSide: BorderSide(color: colors.border),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: PeepColors.primary, width: 1.5),
+        borderSide: BorderSide(color: colors.accent, width: 1.5),
       ),
-      labelStyle: const TextStyle(color: PeepColors.muted),
-      hintStyle: const TextStyle(color: PeepColors.subtle),
+      labelStyle: TextStyle(color: colors.muted),
+      hintStyle: TextStyle(color: colors.subtle),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
@@ -93,7 +165,7 @@ ThemeData buildPeepTheme() {
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(48, 48),
         shape: shape,
-        side: const BorderSide(color: PeepColors.border),
+        side: BorderSide(color: colors.border),
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
@@ -103,17 +175,17 @@ ThemeData buildPeepTheme() {
       ),
     ),
     dialogTheme: DialogThemeData(
-      backgroundColor: Colors.white,
+      backgroundColor: colors.surface,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
     ),
-    bottomSheetTheme: const BottomSheetThemeData(
-      backgroundColor: Colors.white,
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: colors.surface,
       showDragHandle: true,
     ),
     navigationBarTheme: NavigationBarThemeData(
-      backgroundColor: Colors.white,
-      indicatorColor: PeepColors.primarySoft,
+      backgroundColor: colors.surface,
+      indicatorColor: colors.primarySoft,
       height: 76,
       labelTextStyle: WidgetStateProperty.resolveWith(
         (states) => TextStyle(
@@ -122,8 +194,8 @@ ThemeData buildPeepTheme() {
               ? FontWeight.w700
               : FontWeight.w500,
           color: states.contains(WidgetState.selected)
-              ? PeepColors.primary
-              : PeepColors.muted,
+              ? colors.accent
+              : colors.muted,
         ),
       ),
     ),
@@ -162,7 +234,7 @@ class PeepBrand extends StatelessWidget {
           fontSize: 27,
           fontWeight: FontWeight.w800,
           letterSpacing: -1.2,
-          color: light ? Colors.white : PeepColors.ink,
+          color: light ? Colors.white : context.peep.ink,
         ),
       ),
     ],
@@ -189,7 +261,7 @@ class PeepAvatar extends StatelessWidget {
     ];
     final hash = label.runes.fold<int>(0, (sum, rune) => sum + rune);
     final (background, foreground) = group
-        ? (PeepColors.primarySoft, PeepColors.primary)
+        ? (context.peep.primarySoft, context.peep.accent)
         : palettes[hash % palettes.length];
     return CircleAvatar(
       radius: radius,

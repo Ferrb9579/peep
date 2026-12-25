@@ -63,7 +63,7 @@ class _AccountScreenState extends State<AccountScreen> {
                   _createAccount
                       ? 'Create your account and find your people.'
                       : 'Good conversations start here.\nSign in to pick up where you left off.',
-                  style: const TextStyle(color: PeepColors.muted, height: 1.6),
+                  style: TextStyle(color: context.peep.muted, height: 1.6),
                 ),
                 const SizedBox(height: 28),
                 SegmentedButton<bool>(
@@ -74,9 +74,9 @@ class _AccountScreenState extends State<AccountScreen> {
                   selected: {_createAccount},
                   showSelectedIcon: false,
                   style: SegmentedButton.styleFrom(
-                    selectedBackgroundColor: PeepColors.primarySoft,
-                    selectedForegroundColor: PeepColors.primary,
-                    side: const BorderSide(color: PeepColors.border),
+                    selectedBackgroundColor: context.peep.primarySoft,
+                    selectedForegroundColor: context.peep.accent,
+                    side: BorderSide(color: context.peep.border),
                     padding: const EdgeInsets.symmetric(vertical: 14),
                   ),
                   onSelectionChanged: widget.busy
@@ -170,12 +170,12 @@ class _AccountScreenState extends State<AccountScreen> {
                     child: Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
-                        color: PeepColors.danger.withValues(alpha: .07),
+                        color: context.peep.danger.withValues(alpha: .07),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
                         widget.error!,
-                        style: const TextStyle(color: PeepColors.danger),
+                        style: TextStyle(color: context.peep.danger),
                       ),
                     ),
                   ),
@@ -209,15 +209,22 @@ class _AccountScreenState extends State<AccountScreen> {
                         ),
                 ),
                 const SizedBox(height: 18),
-                const Row(
+                Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.lock_outline, size: 14, color: PeepColors.muted),
+                    Icon(
+                      Icons.lock_outline,
+                      size: 14,
+                      color: context.peep.muted,
+                    ),
                     SizedBox(width: 6),
                     Flexible(
                       child: Text(
                         'Private by design. Connected by you.',
-                        style: TextStyle(fontSize: 12, color: PeepColors.muted),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: context.peep.muted,
+                        ),
                       ),
                     ),
                   ],
@@ -227,9 +234,9 @@ class _AccountScreenState extends State<AccountScreen> {
                   tilePadding: EdgeInsets.zero,
                   shape: const Border(),
                   collapsedShape: const Border(),
-                  title: const Text(
+                  title: Text(
                     'Connection settings',
-                    style: TextStyle(fontSize: 12, color: PeepColors.muted),
+                    style: TextStyle(fontSize: 12, color: context.peep.muted),
                   ),
                   children: [
                     TextFormField(
@@ -257,9 +264,9 @@ class _AccountScreenState extends State<AccountScreen> {
       );
       return Container(
         decoration: BoxDecoration(
-          color: Colors.white,
+          color: context.peep.surface,
           borderRadius: BorderRadius.circular(32),
-          border: Border.all(color: PeepColors.border),
+          border: Border.all(color: context.peep.border),
         ),
         clipBehavior: Clip.antiAlias,
         child: wide
@@ -281,7 +288,7 @@ class _WelcomePanel extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     constraints: const BoxConstraints(minHeight: 700),
     padding: const EdgeInsets.all(48),
-    decoration: const BoxDecoration(color: PeepColors.navy),
+    decoration: BoxDecoration(color: context.peep.sidebar),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,

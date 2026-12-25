@@ -1,0 +1,182 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../crypto/identity.dart';
+import '../models/peer_models.dart';
+
+/// A request the server answered with an error, or could not be reached for.
+class ApiException implements Exception {
+  const ApiException(this.message, [this.statusCode]);
+
+  final String message;
+
+  /// Null when no response arrived.
+  final int? statusCode;
+
+  bool get isUnauthorized => statusCode == 401;
+
+  @override
+  String toString() => message;
+}
+
+/// JSON client for the engine that serves [signalingUri].
+class PeepApi {
+  PeepApi(this.signalingUri, {this.token, this._client});
+
+  final Uri signalingUri;
+  final String? token;
+  final http.Client? _client;
+
+  Future<AuthSession> register({
+    required String email,
+    required String username,
+    required String password,
+  }) async => AuthSession.fromJson(
+    await post('/api/register', {
+      'email': email,
+      'username': username,
+      'password': password,
+    }),
+  );
+
+  Future<AuthSession> signIn({
+    required String username,
+    required String password,
+  }) async => AuthSession.fromJson(
+    await post('/api/login', {'username': username, 'password': password}),
+  );
+
+  /// Throws an unauthorized [ApiException] when the session has ended.
+  Future<void> checkSession() => post('/api/session');
+
+  Future<void> signOut() => post('/api/logout');
+
+  Future<void> changePassword({
+    required String current,
+    required String replacement,
+  }) => post('/api/password/change', {
+    'currentPassword': current,
+    'newPassword': replacement,
+  });
+
+  Future<void> publishIdentity(PublicIdentity identity) =>
+      post('/api/identity-key/update', {'publicKey': identity.encode()});
+
+  /// Returns null when the account has not published a post-quantum identity.
+  Future<PublicIdentity?> fetchIdentity(String username) async {
+    final response = await post('/api/identity-key/get', {
+      'username': username,
+    });
+    return PublicIdentity.tryDecode(response['publicKey']);
+  }
+
+  Future<GroupSummary> createGroup({
+    required String name,
+    required List<String> members,
+  }) async => GroupSummary.fromJson(
+    await post('/api/groups/create', {'name': name, 'members': members}),
+  );
+
+  Future<List<GroupSummary>> listGroups() async =>
+      _list(await post('/api/groups/list'), 'groups', GroupSummary.fromJson);
+
+  Future<List<MailboxSummary>> listMailbox() async =>
+      _list(await post('/api/mailbox/list'), 'chats', MailboxSummary.fromJson);
+
+  Future<Map<String, PublicIdentity?>> groupMemberIdentities(
+    String groupId,
+  ) async {
+    final response = await post('/api/groups/member-keys', {
+      'groupId': groupId,
+    });
+    return Map.fromEntries(
+      _list(
+        response,
+        'members',
+        (json) => MapEntry(
+          json['username'] as String,
+          PublicIdentity.tryDecode(json['publicKey']),
+        ),
+      ),
+    );
+  }
+
+  Future<String?> fetchGroupKeyEnvelope(String groupId) async =>
+      (await post('/api/groups/key-envelope', {
+            'groupId': groupId,
+          }))['encryptedKey']
+          as String?;
+
+  Future<void> publishGroupKeyEnvelopes(
+    String groupId,
+    Map<String, String> envelopes,
+  ) => post('/api/groups/key-envelopes/update', {
+    'groupId': groupId,
+    'envelopes': [
+      for (final MapEntry(:key, :value) in envelopes.entries)
+        {'username': key, 'encryptedKey': value},
+    ],
+  });
+
+  /// Posts [body] with the session token and returns the decoded object.
+  Future<Map<String, dynamic>> post(
+    String path, [
+    Map<String, dynamic> body = const {},
+  ]) async {
+    final uri = signalingUri.replace(
+      scheme: signalingUri.scheme == 'wss' ? 'https' : 'http',
+      path: path,
+      query: '',
+    );
+    final http.Response response;
+    try {
+      response = await (_client?.post ?? http.post)(
+        uri,
+        headers: const {'Content-Type': 'application/json'},
+        body: jsonEncode({'token': ?token, ...body}),
+      ).timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      throw const ApiException('The server took too long to respond.');
+    } catch (_) {
+      throw const ApiException(
+        'Could not reach the server. Check your connection and server address.',
+      );
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      decoded = null;
+    }
+    final json = decoded is Map<String, dynamic> ? decoded : null;
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final message = json?['error'];
+      throw ApiException(
+        message is String
+            ? message
+            : 'Request failed (${response.statusCode}).',
+        response.statusCode,
+      );
+    }
+    if (json == null) {
+      throw const ApiException('The server returned an invalid response.');
+    }
+    return json;
+  }
+
+  static List<T> _list<T>(
+    Map<String, dynamic> response,
+    String key,
+    T Function(Map<String, dynamic>) convert,
+  ) {
+    final values = response[key];
+    return values is List
+        ? values
+              .whereType<Map<String, dynamic>>()
+              .map(convert)
+              .toList(growable: false)
+        : const [];
+  }
+}
