@@ -1,24 +1,27 @@
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{io, sync::LazyLock};
 
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
 };
-use base64::{Engine as _, engine::general_purpose};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::mailbox::database_path_from_env;
+use crate::db::{
+    Database, forbidden, hash_token, invalid, random_id, to_io_error, unix_seconds, user_id,
+};
+
+const DAY: i64 = 24 * 60 * 60;
+/// Sessions expire after this much inactivity.
+const SESSION_IDLE_SECONDS: i64 = 60 * DAY;
+
+/// Verified when a username is unknown so that both login failures cost the same.
+static DUMMY_HASH: LazyLock<String> =
+    LazyLock::new(|| hash_password("not a real password").unwrap_or_default());
 
 #[derive(Clone)]
 pub struct AuthStore {
-    connection: Arc<Mutex<Connection>>,
+    database: Database,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -29,47 +32,8 @@ pub struct AuthSession {
 }
 
 impl AuthStore {
-    pub fn open_from_env() -> io::Result<Self> {
-        Self::open(database_path_from_env())
-    }
-
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let connection = Connection::open(path).map_err(to_io_error)?;
-        connection
-            .execute_batch(
-                "\
-                PRAGMA journal_mode = WAL;
-                PRAGMA foreign_keys = ON;
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    email TEXT NOT NULL UNIQUE,
-                    username TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
-                CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
-                ",
-            )
-            .map_err(to_io_error)?;
-
-        Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
-        })
+    pub fn new(database: Database) -> Self {
+        Self { database }
     }
 
     pub fn register(&self, email: &str, username: &str, password: &str) -> io::Result<AuthSession> {
@@ -77,10 +41,10 @@ impl AuthStore {
         let username = normalize_username(username)?;
         validate_password(password)?;
 
+        // Hash before taking the database lock: Argon2 is deliberately slow.
         let password_hash = hash_password(password)?;
-        let created_at = unix_seconds()?;
-        let token = random_token()?;
-        let mut connection = self.connection.lock().map_err(lock_error)?;
+        let created_at = unix_seconds();
+        let mut connection = self.database.lock()?;
         let transaction = connection.transaction().map_err(to_io_error)?;
 
         for (column, value, message) in [
@@ -109,20 +73,12 @@ impl AuthStore {
 
         transaction
             .execute(
-                "\
-                INSERT INTO users (email, username, password_hash, created_at)
-                VALUES (?1, ?2, ?3, ?4)
-                ",
+                "INSERT INTO users (email, username, password_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![email, username, password_hash, created_at],
             )
             .map_err(to_io_error)?;
-        let user_id = transaction.last_insert_rowid();
-        transaction
-            .execute(
-                "INSERT INTO sessions (token, user_id, created_at) VALUES (?1, ?2, ?3)",
-                params![token, user_id, created_at],
-            )
-            .map_err(to_io_error)?;
+        let token = insert_session(&transaction, transaction.last_insert_rowid())?;
         transaction.commit().map_err(to_io_error)?;
 
         Ok(AuthSession {
@@ -134,11 +90,9 @@ impl AuthStore {
 
     pub fn login(&self, username: &str, password: &str) -> io::Result<Option<AuthSession>> {
         let username = normalize_username(username)?;
-        let created_at = unix_seconds()?;
-        let token = random_token()?;
-        let mut connection = self.connection.lock().map_err(lock_error)?;
-        let transaction = connection.transaction().map_err(to_io_error)?;
-        let user = transaction
+        let user = self
+            .database
+            .lock()?
             .query_row(
                 "SELECT id, email, password_hash FROM users WHERE username = ?1",
                 params![username],
@@ -154,20 +108,13 @@ impl AuthStore {
             .map_err(to_io_error)?;
 
         let Some((user_id, email, password_hash)) = user else {
+            let _ = verify_password(password, &DUMMY_HASH);
             return Ok(None);
         };
         if !verify_password(password, &password_hash)? {
             return Ok(None);
         }
-
-        transaction
-            .execute(
-                "INSERT INTO sessions (token, user_id, created_at) VALUES (?1, ?2, ?3)",
-                params![token, user_id, created_at],
-            )
-            .map_err(to_io_error)?;
-        transaction.commit().map_err(to_io_error)?;
-
+        let token = insert_session(&*self.database.lock()?, user_id)?;
         Ok(Some(AuthSession {
             token,
             username,
@@ -175,64 +122,141 @@ impl AuthStore {
         }))
     }
 
+    /// Resolves a token, extending its idle lifetime at most once per day.
     pub fn session(&self, token: &str) -> io::Result<Option<AuthSession>> {
-        let connection = self.connection.lock().map_err(lock_error)?;
-        connection
+        let now = unix_seconds();
+        let hashed = hash_token(token);
+        let connection = self.database.lock()?;
+        let found = connection
             .query_row(
-                "\
-                SELECT sessions.token, users.username, users.email
-                FROM sessions
-                JOIN users ON users.id = sessions.user_id
-                WHERE sessions.token = ?1
-                ",
-                params![token],
+                "SELECT users.username, users.email, sessions.last_used_at
+                 FROM sessions
+                 JOIN users ON users.id = sessions.user_id
+                 WHERE sessions.token = ?1 AND sessions.last_used_at > ?2",
+                params![hashed, now - SESSION_IDLE_SECONDS],
                 |row| {
-                    Ok(AuthSession {
-                        token: row.get(0)?,
-                        username: row.get(1)?,
-                        email: row.get(2)?,
-                    })
+                    Ok((
+                        AuthSession {
+                            token: token.to_string(),
+                            username: row.get(0)?,
+                            email: row.get(1)?,
+                        },
+                        row.get::<_, i64>(2)?,
+                    ))
                 },
             )
             .optional()
-            .map_err(to_io_error)
+            .map_err(to_io_error)?;
+        let Some((session, last_used_at)) = found else {
+            return Ok(None);
+        };
+        if now - last_used_at > DAY {
+            connection
+                .execute(
+                    "UPDATE sessions SET last_used_at = ?1 WHERE token = ?2",
+                    params![now, hashed],
+                )
+                .map_err(to_io_error)?;
+        }
+        Ok(Some(session))
+    }
+
+    pub fn logout(&self, token: &str) -> io::Result<()> {
+        self.database
+            .lock()?
+            .execute(
+                "DELETE FROM sessions WHERE token = ?1",
+                params![hash_token(token)],
+            )
+            .map_err(to_io_error)?;
+        Ok(())
+    }
+
+    /// Replaces the password and signs out every other device.
+    pub fn change_password(
+        &self,
+        session: &AuthSession,
+        current: &str,
+        replacement: &str,
+    ) -> io::Result<()> {
+        validate_password(replacement)?;
+        let password_hash: String = self
+            .database
+            .lock()?
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = ?1",
+                params![session.username],
+                |row| row.get(0),
+            )
+            .map_err(to_io_error)?;
+        if !verify_password(current, &password_hash)? {
+            return Err(forbidden("Your current password is incorrect."));
+        }
+        let replacement_hash = hash_password(replacement)?;
+        let mut connection = self.database.lock()?;
+        let transaction = connection.transaction().map_err(to_io_error)?;
+        transaction
+            .execute(
+                "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+                params![replacement_hash, session.username],
+            )
+            .map_err(to_io_error)?;
+        transaction
+            .execute(
+                "DELETE FROM sessions
+                 WHERE user_id = (SELECT id FROM users WHERE username = ?1) AND token != ?2",
+                params![session.username, hash_token(&session.token)],
+            )
+            .map_err(to_io_error)?;
+        transaction.commit().map_err(to_io_error)
     }
 
     pub fn user_exists(&self, username: &str) -> io::Result<bool> {
         let username = normalize_username(username)?;
-        let connection = self.connection.lock().map_err(lock_error)?;
-        let exists = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
-                params![username],
-                |row| row.get::<_, i64>(0),
+        Ok(user_id(&*self.database.lock()?, &username)?.is_some())
+    }
+
+    pub fn purge_expired(&self) -> io::Result<()> {
+        self.database
+            .lock()?
+            .execute(
+                "DELETE FROM sessions WHERE last_used_at <= ?1",
+                params![unix_seconds() - SESSION_IDLE_SECONDS],
             )
             .map_err(to_io_error)?;
-        Ok(exists == 1)
+        Ok(())
     }
+}
+
+fn insert_session(connection: &rusqlite::Connection, user_id: i64) -> io::Result<String> {
+    let token = random_id(32);
+    let now = unix_seconds();
+    connection
+        .execute(
+            "INSERT INTO sessions (token, user_id, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            params![hash_token(&token), user_id, now],
+        )
+        .map_err(to_io_error)?;
+    Ok(token)
 }
 
 fn normalize_email(email: &str) -> io::Result<String> {
     let email = email.trim().to_ascii_lowercase();
     if !email.contains('@') || email.len() > 254 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "email is invalid",
-        ));
+        return Err(invalid("email is invalid"));
     }
     Ok(email)
 }
 
 pub fn normalize_username(username: &str) -> io::Result<String> {
     let username = username.trim().to_ascii_lowercase();
-    let valid = username.len() >= 3
-        && username.len() <= 32
+    let valid = (3..=32).contains(&username.len())
         && username
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
     if !valid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid(
             "username must be 3-32 chars using letters, numbers, _ or -",
         ));
     }
@@ -240,11 +264,9 @@ pub fn normalize_username(username: &str) -> io::Result<String> {
 }
 
 fn validate_password(password: &str) -> io::Result<()> {
-    if password.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "password must be at least 8 characters",
-        ));
+    // The upper bound keeps Argon2 input, and therefore login cost, bounded.
+    if !(8..=1024).contains(&password.len()) {
+        return Err(invalid("password must be at least 8 characters"));
     }
     Ok(())
 }
@@ -254,48 +276,28 @@ fn hash_password(password: &str) -> io::Result<String> {
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
-        .map_err(password_hash_error)
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn verify_password(password: &str, password_hash: &str) -> io::Result<bool> {
-    let parsed = PasswordHash::new(password_hash).map_err(password_hash_error)?;
+    let parsed =
+        PasswordHash::new(password_hash).map_err(|error| io::Error::other(error.to_string()))?;
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
-}
-
-fn random_token() -> io::Result<String> {
-    let mut bytes = [0_u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-}
-
-fn unix_seconds() -> io::Result<i64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(to_io_error)?
-        .as_secs() as i64)
-}
-
-fn to_io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::other(error)
-}
-
-fn password_hash_error(error: argon2::password_hash::Error) -> io::Error {
-    io::Error::other(error.to_string())
-}
-
-fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
-    io::Error::other("auth sqlite connection lock poisoned")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn store() -> AuthStore {
+        AuthStore::new(Database::open(":memory:").unwrap())
+    }
+
     #[test]
     fn duplicate_registration_is_readable_and_keeps_original_account() {
-        let store = AuthStore::open(":memory:").unwrap();
+        let store = store();
         store
             .register("alice@example.invalid", "alice", "password123")
             .unwrap();
@@ -317,5 +319,39 @@ mod tests {
         store
             .register("other@example.invalid", "other", "different123")
             .unwrap();
+    }
+
+    #[test]
+    fn logout_password_change_and_expiry_revoke_sessions() {
+        let store = store();
+        let first = store
+            .register("alice@example.invalid", "alice", "password123")
+            .unwrap();
+        let second = store.login("alice", "password123").unwrap().unwrap();
+        store.logout(&second.token).unwrap();
+        assert!(store.session(&second.token).unwrap().is_none());
+
+        let third = store.login("alice", "password123").unwrap().unwrap();
+        assert_eq!(
+            store
+                .change_password(&first, "wrong", "newpassword1")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        store
+            .change_password(&first, "password123", "newpassword1")
+            .unwrap();
+        assert!(store.session(&first.token).unwrap().is_some());
+        assert!(store.session(&third.token).unwrap().is_none());
+        assert!(store.login("alice", "password123").unwrap().is_none());
+
+        store
+            .database
+            .lock()
+            .unwrap()
+            .execute("UPDATE sessions SET last_used_at = 1", [])
+            .unwrap();
+        assert!(store.session(&first.token).unwrap().is_none());
     }
 }

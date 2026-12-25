@@ -78,6 +78,28 @@ pub enum SfuRole {
     PublishSubscribe,
 }
 
+const ICE_GATHERING_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// STUN servers that reveal the engine's public address behind NAT, from the
+/// comma-separated PEEP_STUN_URLS. Set it to an empty value to use none.
+fn ice_servers() -> Vec<RTCIceServer> {
+    let urls = std::env::var("PEEP_STUN_URLS")
+        .unwrap_or_else(|_| "stun:stun.l.google.com:19302".to_string());
+    let urls: Vec<String> = urls
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .collect();
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    vec![RTCIceServer {
+        urls,
+        ..Default::default()
+    }]
+}
+
 impl SfuServer {
     pub fn new(track_ready: mpsc::UnboundedSender<(String, String)>) -> io::Result<Self> {
         let mut media_engine = MediaEngine::default();
@@ -109,10 +131,7 @@ impl SfuServer {
         let connection = Arc::new(
             self.api
                 .new_peer_connection(RTCConfiguration {
-                    ice_servers: vec![RTCIceServer {
-                        urls: vec!["stun:stun.l.google.com:19302".to_string()],
-                        ..Default::default()
-                    }],
+                    ice_servers: ice_servers(),
                     ..Default::default()
                 })
                 .await
@@ -137,7 +156,9 @@ impl SfuServer {
             .set_local_description(answer)
             .await
             .map_err(to_io_error)?;
-        let _ = gather_complete.recv().await;
+        // Local candidates are ready at once; don't hold up the call for a
+        // STUN server that a firewall blocks.
+        let _ = tokio::time::timeout(ICE_GATHERING_LIMIT, gather_complete.recv()).await;
         let answer = connection
             .local_description()
             .await
@@ -358,12 +379,12 @@ fn spawn_sender_rtcp_forwarder(sender: Arc<RTCRtpSender>, forwarded_track: Arc<S
             let Ok((packets, _)) = result else {
                 break;
             };
-            if forwarded_track.is_video {
-                if let Some(packet) = packets.iter().find_map(|packet| {
+            if forwarded_track.is_video
+                && let Some(packet) = packets.iter().find_map(|packet| {
                     upstream_pli_for_feedback(packet.as_ref(), forwarded_track.source_ssrc)
-                }) {
-                    let _ = request_keyframe_with_packet(&forwarded_track, packet).await;
-                }
+                })
+            {
+                let _ = request_keyframe_with_packet(&forwarded_track, packet).await;
             }
         }
     });
@@ -428,10 +449,10 @@ fn is_picture_loss_indication(packet: &(dyn Packet + Send + Sync)) -> bool {
 
 impl Drop for SfuServer {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.rooms) == 1 {
-            if let Ok(mut rooms) = self.rooms.try_lock() {
-                rooms.clear();
-            }
+        if Arc::strong_count(&self.rooms) == 1
+            && let Ok(mut rooms) = self.rooms.try_lock()
+        {
+            rooms.clear();
         }
     }
 }
