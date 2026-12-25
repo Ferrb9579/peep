@@ -31,9 +31,15 @@ class GroupKeys {
           'share this group’s encryption key.',
         );
       }
-      if (known != null && _epoch(sealed) <= known.epoch) return known;
+      bool isNewer(int epoch, Object? id) =>
+          known == null ||
+          epoch > known.epoch ||
+          // Two of the owner's devices replaced the key at the same time, and
+          // the server kept the other one's.
+          epoch == known.epoch && id is String && id != known.currentId;
+      if (!isNewer(_epoch(sealed), sealed['keyId'])) return known!;
       final (key, epoch) = await _open(group, sealed);
-      if (known != null && epoch <= known.epoch) return known;
+      if (!isNewer(epoch, GroupKeyRing.idOf(key))) return known!;
       final ring =
           known?.replacedBy(key, epoch: epoch) ??
           GroupKeyRing(epoch: epoch, keys: [key]);
@@ -63,8 +69,9 @@ class GroupKeys {
   /// Follows changes to the group. Its owner replaces the key after someone
   /// left, so that they cannot read what is written from then on.
   Future<List<String>> maintain(GroupSummary group) async {
-    final ring = await vault.groupKeys(group.id);
-    if (ring == null) return const [];
+    if (await vault.groupKeys(group.id) == null) return const [];
+    // Another of the owner's devices may have done this already.
+    final ring = await load(group);
     final members = {...group.members};
     if (group.owner == vault.username &&
         (ring.members.length != members.length ||
@@ -116,6 +123,7 @@ class GroupKeys {
         'from': vault.username,
         'handshake': handshake,
         'epoch': ring.epoch,
+        'keyId': ring.currentId,
         ...await encryptJson(sealingKey.bytes, {
           'key': base64Encode(ring.current),
           'epoch': ring.epoch,
@@ -123,11 +131,17 @@ class GroupKeys {
       });
     }
     if (envelopes.isNotEmpty) {
-      await api.publishGroupKeyEnvelopes(
-        group.id,
-        envelopes,
-        epoch: ring.epoch,
-      );
+      try {
+        await api.publishGroupKeyEnvelopes(
+          group.id,
+          envelopes,
+          epoch: ring.epoch,
+          keyId: ring.currentId,
+        );
+      } on ApiException catch (error) {
+        if (!error.isConflict) rethrow;
+        await load(group);
+      }
     }
     return needsReview;
   }

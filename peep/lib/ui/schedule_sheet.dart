@@ -5,7 +5,7 @@ import 'interaction_feedback.dart';
 import 'peep_theme.dart';
 import 'time_format.dart';
 
-/// Today, tomorrow or a date, followed by the time.
+/// A date, by name if it is a day before or after today, followed by the time.
 String describeMoment(BuildContext context, DateTime moment) {
   final localizations = MaterialLocalizations.of(context);
   final time = clockTime(context, moment);
@@ -13,11 +13,12 @@ String describeMoment(BuildContext context, DateTime moment) {
   final days = DateUtils.dateOnly(
     moment,
   ).difference(DateUtils.dateOnly(now)).inHours;
-  final day = days < 12
-      ? 'Today'
-      : days < 36
-      ? 'Tomorrow'
-      : localizations.formatMediumDate(moment);
+  final day = switch (days) {
+    >= 36 || < -36 => localizations.formatMediumDate(moment),
+    >= 12 => 'Tomorrow',
+    < -12 => 'Yesterday',
+    _ => 'Today',
+  };
   return '$day, $time';
 }
 

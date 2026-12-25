@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart';
 
 import 'crypto/identity.dart' show secureRandomBytes;
 import 'crypto/key_exchange.dart' show DerivedKey;
+import 'crypto/secure_session.dart' show ReplyKeys;
 import 'media/ice_servers.dart';
 import 'messaging/messenger.dart';
 import 'models/peer_models.dart';
@@ -27,12 +28,31 @@ Future<void> initializePlatformServices() async {
   storage.keys.toList().where(isRetiredKeyRecord).forEach(storage.remove);
 }
 
+/// Which browser this is; null in an app.
+String? get browserName {
+  final agent = html.window.navigator.userAgent;
+  // Most browsers also claim to be Chrome and Safari, so those come last.
+  for (final (mark, name) in const [
+    ('Edg', 'Edge'),
+    ('OPR/', 'Opera'),
+    ('SamsungBrowser', 'Samsung Internet'),
+    ('Firefox', 'Firefox'),
+    ('FxiOS', 'Firefox'),
+    ('CriOS', 'Chrome'),
+    ('Chrome', 'Chrome'),
+    ('Safari', 'Safari'),
+  ]) {
+    if (agent.contains(mark)) return name;
+  }
+  return 'Browser';
+}
+
 Future<void> muteNotifications(Set<String> contacts) async {}
 
 Future<void> cacheNotificationKey(
   String contact,
   DerivedKey key, {
-  required bool confirmed,
+  ReplyKeys? reply,
 }) async {}
 
 Future<void> startMessageNotifications({
@@ -1820,10 +1840,10 @@ class PeerClient implements PeerTransport {
   }
 
   @override
-  Future<void> onContactLeft() async {
+  Future<void> onContactLeft({bool replaced = false}) async {
     // Their server connection dropped. An open channel means they are still
     // reachable; if they really left, it closes on its own.
-    if (!channelOpen) await _resetPeerConnection();
+    if (replaced || !channelOpen) await _resetPeerConnection();
   }
 
   @override

@@ -183,8 +183,79 @@ fn migrate(connection: &mut Connection) -> io::Result<()> {
             )
             .map_err(to_io_error)?;
     }
+    if version < 3 {
+        connection.execute_batch(DEVICES).map_err(to_io_error)?;
+    }
     Ok(())
 }
+
+/// Gives every signed-in device its own queue. Before, an account had one
+/// queue and a message was deleted once any device had it.
+const DEVICES: &str = "
+BEGIN;
+ALTER TABLE sessions ADD COLUMN id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN linked INTEGER NOT NULL DEFAULT 0;
+UPDATE sessions SET id = lower(hex(randomblob(12))), linked = 1;
+CREATE UNIQUE INDEX idx_sessions_id ON sessions(id);
+CREATE TABLE mailbox_deliveries (
+    username TEXT NOT NULL,
+    device TEXT NOT NULL,
+    room TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    quiet INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(username, device, room, message_id),
+    FOREIGN KEY(message_id) REFERENCES mailbox_messages(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX idx_mailbox_deliveries_message ON mailbox_deliveries(message_id);
+INSERT INTO mailbox_deliveries (username, device, room, message_id)
+    SELECT CASE WHEN room GLOB 'dm:' || sender || ':*'
+        THEN substr(room, length(sender) + 5)
+        ELSE substr(room, 4, length(room) - length(sender) - 4) END, '', room, id
+    FROM mailbox_messages;
+CREATE TABLE device_group_deliveries (
+    username TEXT NOT NULL,
+    device TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    quiet INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(username, device, group_id, message_id),
+    FOREIGN KEY(message_id) REFERENCES group_messages(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+INSERT INTO device_group_deliveries (username, device, group_id, message_id)
+    SELECT username, '', group_id, message_id FROM group_deliveries;
+DROP TABLE group_deliveries;
+ALTER TABLE device_group_deliveries RENAME TO group_deliveries;
+CREATE INDEX idx_group_deliveries_message ON group_deliveries(message_id);
+ALTER TABLE scheduled_messages ADD COLUMN device TEXT NOT NULL DEFAULT '';
+ALTER TABLE group_key_envelopes ADD COLUMN key_id TEXT NOT NULL DEFAULT '';
+CREATE TABLE link_requests (
+    device TEXT PRIMARY KEY,
+    request TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    answer TEXT
+);
+CREATE TABLE archive_parts (
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, name, part),
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE TABLE backups (
+    user_id INTEGER PRIMARY KEY,
+    upload TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    parts INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+PRAGMA user_version = 3;
+COMMIT;
+";
 
 fn migrate_sessions(connection: &mut Connection) -> io::Result<()> {
     let transaction = connection.transaction().map_err(to_io_error)?;
@@ -327,8 +398,13 @@ mod tests {
                 "alice"
             );
             assert!(auth.session(&stored).unwrap().is_none());
+            let device = auth.session("legacy-token").unwrap().unwrap().device;
+            crate::devices::DeviceStore::new(database.clone())
+                .publish_identity("alice", &device, "key", false)
+                .unwrap();
             let mailbox = crate::mailbox::MailboxStore::new(database);
-            assert_eq!(mailbox.pending("dm:alice:bob", "alice").unwrap().len(), 1);
+            let pending = mailbox.pending("dm:alice:bob", "alice", &device).unwrap();
+            assert_eq!(pending.len(), 1);
         }
         for suffix in ["", "-shm", "-wal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

@@ -32,27 +32,14 @@ pub struct GroupKeyEnvelopeInput {
     /// Raised whenever the group's key is replaced.
     #[serde(default)]
     pub epoch: i64,
+    /// Names the key, so that two devices cannot replace it differently.
+    #[serde(default)]
+    pub key_id: String,
 }
 
 impl KeyStore {
     pub fn new(database: Database) -> Self {
         Self { database }
-    }
-
-    pub fn update_identity_key(&self, username: &str, public_key: &str) -> io::Result<()> {
-        let public_key = validate_key_material(public_key, "public key")?;
-        let connection = self.database.lock()?;
-        let user_id = require_user_id(&connection, username)?;
-        connection
-            .execute(
-                "INSERT INTO identity_keys (user_id, public_key, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(user_id) DO UPDATE SET
-                     public_key = excluded.public_key, updated_at = excluded.updated_at",
-                params![user_id, public_key, unix_seconds()],
-            )
-            .map_err(to_io_error)?;
-        Ok(())
     }
 
     pub fn identity_key(&self, username: &str) -> io::Result<MemberPublicKey> {
@@ -112,25 +99,41 @@ impl KeyStore {
         let transaction = connection.transaction().map_err(to_io_error)?;
         require_group_member(&transaction, requester, group_id)?;
         for envelope in envelopes {
+            let conflict: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM group_key_envelopes
+                     WHERE group_id = ?1 AND epoch = ?2 AND key_id NOT IN ('', ?3))",
+                    params![group_id, envelope.epoch, envelope.key_id],
+                    |row| row.get(0),
+                )
+                .map_err(to_io_error)?;
+            if conflict && !envelope.key_id.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another device already replaced this group's key",
+                ));
+            }
             let username = normalize_username(&envelope.username)?;
             let encrypted_key = validate_key_material(&envelope.encrypted_key, "encrypted key")?;
             let user_id = require_group_member(&transaction, &username, group_id)?;
             transaction
                 .execute(
                     "INSERT INTO group_key_envelopes
-                         (group_id, user_id, encrypted_key, updated_at, epoch)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                         (group_id, user_id, encrypted_key, updated_at, epoch, key_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(group_id, user_id) DO UPDATE SET
                          encrypted_key = excluded.encrypted_key,
                          updated_at = excluded.updated_at,
-                         epoch = excluded.epoch
+                         epoch = excluded.epoch,
+                         key_id = excluded.key_id
                      WHERE excluded.epoch >= group_key_envelopes.epoch",
                     params![
                         group_id,
                         user_id,
                         encrypted_key,
                         unix_seconds(),
-                        envelope.epoch
+                        envelope.epoch,
+                        envelope.key_id,
                     ],
                 )
                 .map_err(to_io_error)?;

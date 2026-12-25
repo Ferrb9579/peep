@@ -86,6 +86,50 @@ class AppPreferences {
         }),
       );
 
+  /// Chat preferences and calls, for the user's other devices.
+  Future<Map<String, dynamic>> export(String username) async => {
+    'chats': (await loadChatPreferences(username)).toJson(),
+    'calls': [for (final call in await loadCalls(username)) call.toJson()],
+    'recoveryKey': ?await loadRecoveryKey(username),
+  };
+
+  /// Adopts what [export] returned elsewhere. Unless told to [replace] them,
+  /// existing choices are kept.
+  Future<void> import(
+    String username,
+    Map<String, dynamic> exported, {
+    required bool replace,
+  }) async {
+    if (exported['chats'] case final Map<String, dynamic> chats
+        when replace || await _secrets.read('$_chatsKey$username') == null) {
+      await saveChatPreferences(username, ChatPreferences.fromJson(chats));
+    }
+    if (exported['recoveryKey'] case final String key
+        when replace || await loadRecoveryKey(username) == null) {
+      await saveRecoveryKey(username, key);
+    }
+    if (exported['calls'] case final List<dynamic> calls) {
+      final merged = {
+        for (final call in [
+          ...await loadCalls(username),
+          for (final call in calls) ?CallHistoryEntry.tryParse(call),
+        ])
+          (call.title, call.startedAt): call,
+      }.values.toList()..sort((a, b) => b.startedAt.compareTo(a.startedAt));
+      await saveCalls(username, merged);
+    }
+  }
+
+  static const _backupKey = 'peep:backup:';
+
+  /// The recovery key of this account's backup, if backups are on.
+  Future<String?> loadRecoveryKey(String username) =>
+      _secrets.read('$_backupKey$username');
+
+  Future<void> saveRecoveryKey(String username, String? key) => key == null
+      ? _secrets.delete('$_backupKey$username')
+      : _secrets.write('$_backupKey$username', key);
+
   static Map<String, dynamic> _decode(String stored) {
     try {
       return jsonDecode(stored) as Map<String, dynamic>;

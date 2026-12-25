@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart' show protected;
 import '../crypto/identity.dart' show secureRandomBytes, safetyNumber;
 import '../crypto/key_exchange.dart';
 import '../crypto/key_vault.dart';
+import '../crypto/own_copies.dart';
 import '../crypto/secure_session.dart';
 import '../models/attachment_payload.dart';
 import '../models/peer_models.dart';
@@ -81,9 +82,10 @@ abstract class Messenger {
     for (final message in history) {
       final id = message.id;
       if (id == null) continue;
-      if (!message.isLocal) {
-        _seen.add(_seenKey(message.sender, id));
-      } else {
+      _seen.add(
+        _seenKey(message.isLocal ? vault.username : message.sender, id),
+      );
+      if (message.isLocal) {
         if (message.isWaiting) _scheduled[id] = message;
         if (message.status == MessageStatus.sending && !message.deleted) {
           _outbox[id] = _Outgoing(message);
@@ -112,7 +114,11 @@ abstract class Messenger {
   Future<void> _sending = Future.value();
   Future<void> _receiving = Future.value();
   bool _closed = false;
+  bool _visible = true;
   int _highestStored = 0;
+
+  /// Received while the conversation was open, but not on screen.
+  int _receivedUnread = 0;
   int? _firstHeld;
   Timer? _ackTimer;
   Timer? _typingTimer;
@@ -162,6 +168,16 @@ abstract class Messenger {
   @protected
   void onReceived(String id) {}
 
+  /// Whether the conversation is on screen, so that what arrives counts as
+  /// read on the user's other devices too.
+  void setVisible(bool visible) {
+    _visible = visible;
+    if (visible && _receivedUnread > 0) {
+      _socket?.send({'type': 'stored-ack', 'upTo': _receivedUnread});
+      _receivedUnread = 0;
+    }
+  }
+
   @protected
   void openSocket() {
     if (_closed) return;
@@ -173,6 +189,7 @@ abstract class Messenger {
       onOpen: () {
         // Everything unacknowledged is delivered again on a new connection.
         _highestStored = 0;
+        _receivedUnread = 0;
         _firstHeld = null;
         _incoming.clear();
         callbacks.onLog('Connected to the server.');
@@ -339,6 +356,7 @@ abstract class Messenger {
 
   void _enqueue(ChatMessage message) {
     _outbox[message.id!] = _Outgoing(message);
+    _seen.add(_seenKey(vault.username, message.id!));
     _typingSentAt = null;
     callbacks.onMessage(message);
     pump();
@@ -519,7 +537,12 @@ abstract class Messenger {
     }
     if (upTo <= 0) return;
     await callbacks.persist();
-    _socket?.send({'type': 'stored-ack', 'upTo': upTo});
+    if (!_visible) _receivedUnread = upTo;
+    _socket?.send({
+      'type': 'stored-ack',
+      'upTo': upTo,
+      if (!_visible) 'read': false,
+    });
   }
 
   /// Handles server messages common to direct and group conversations.
@@ -539,36 +562,40 @@ abstract class Messenger {
     }
   }
 
-  /// Handles payloads common to direct and group conversations.
+  /// Handles payloads common to direct and group conversations. The user wrote
+  /// [own] ones on another device.
   @protected
   void handleContent(
     Map<String, dynamic> payload, {
     String? sender,
+    bool own = false,
     Map<String, dynamic>? stored,
   }) {
     final id = payload['id'];
     if (id is! String || id.isEmpty || id.length > 128) return;
+    if (own) sender = vault.username;
     final key = _seenKey(sender, id);
     switch (payload['kind']) {
       case 'chat' when payload['text'] is String:
         if (_seen.add(key)) {
-          _setTyping(null);
+          if (!own) _setTyping(null);
           callbacks.onMessage(
             _received(
               id,
               payload['text'] as String,
+              own: own,
               sender: sender,
               sentAt: _sentAt(payload['sentAt']),
               details: payload,
             ),
           );
         }
-        onReceived(id);
+        if (!own) onReceived(id);
       case 'react' || 'edit' || 'delete' || 'timer':
         final event = ChatEvent.tryParse(payload);
         if (event == null || event.value.length > 100000) return;
         if (_seen.add(key)) callbacks.onEvent(event, sender);
-        onReceived(id);
+        if (!own) onReceived(id);
       case 'attachment-start' when !_seen.contains(key):
         final storedAt = stored?['storedAt'];
         try {
@@ -609,6 +636,7 @@ abstract class Messenger {
             _received(
               id,
               incoming.name,
+              own: own,
               sender: sender,
               sentAt: incoming.sentAt,
               details: incoming.details,
@@ -623,8 +651,8 @@ abstract class Messenger {
             ),
           );
         }
-        onReceived(id);
-      case 'typing' when sender != null || this is DirectMessenger:
+        if (!own) onReceived(id);
+      case 'typing' when !own && (sender != null || this is DirectMessenger):
         _setTyping(sender ?? (this as DirectMessenger).contact);
     }
   }
@@ -632,6 +660,7 @@ abstract class Messenger {
   static ChatMessage _received(
     String id,
     String text, {
+    required bool own,
     required String? sender,
     required DateTime sentAt,
     required Map<String, dynamic> details,
@@ -645,15 +674,18 @@ abstract class Messenger {
     return ChatMessage(
       id: id,
       text: text,
-      isLocal: false,
+      isLocal: own,
       sentAt: sentAt,
-      sender: sender,
+      sender: own ? null : sender,
+      status: own ? MessageStatus.sent : null,
       attachment: attachment,
       replyTo: Quote.tryParse(details['replyTo']),
       forwarded: details['forwarded'] == true,
       keepFor: keepFor,
       // Counts from now, so that nothing disappears before it was seen.
-      expiresAt: keepFor == null ? null : DateTime.now().add(keepFor),
+      expiresAt: keepFor == null
+          ? null
+          : (own ? sentAt : DateTime.now()).add(keepFor),
     );
   }
 
@@ -686,7 +718,10 @@ abstract interface class PeerTransport {
 
   /// The signaling connection opened.
   Future<void> onJoined({required bool contactPresent});
-  Future<void> onContactLeft();
+
+  /// Lets go of the contact's device. An open channel shows that they are
+  /// still there, so it is kept unless this device was [replaced] by another.
+  Future<void> onContactLeft({bool replaced = false});
 
   /// A decrypted offer, answer or candidate that the contact really sent.
   Future<void> onSignal(Map<String, dynamic> signal);
@@ -708,12 +743,19 @@ class DirectMessenger extends Messenger {
 
   final String contact;
   final PeerTransport transport;
-  final void Function(DerivedKey key, {required bool confirmed})? onKey;
+  final KeyListener? onKey;
 
   SecureSession? _session;
   ContactTrust? _trust;
   bool _contactPresent = false;
-  bool _visible = true;
+
+  /// Whether this is the one of the user's devices that calls go through.
+  bool _active = true;
+  bool _inCall = false;
+
+  /// Whether neither person uses a second device. Only then may messages take
+  /// the direct channel, which the others would not see.
+  bool _single = false;
   bool _noticed = false;
   final Set<String> _unconfirmed = {};
   final Set<String> _unread = {};
@@ -724,7 +766,7 @@ class DirectMessenger extends Messenger {
   bool get encryptionReady => _session != null;
 
   @override
-  bool get channelOpen => transport.channelOpen;
+  bool get channelOpen => _single && transport.channelOpen;
 
   @override
   bool get canTransmit => _session != null && (channelOpen || socketOpen);
@@ -800,9 +842,23 @@ class DirectMessenger extends Messenger {
     callbacks.onChanged();
   }
 
+  /// Takes over calls and live signals from the user's other devices.
+  void _activate() {
+    if (!_active) _socket?.send(const {'type': 'activate'});
+  }
+
+  /// Keeps a call on this device while the chat is opened on another.
+  void setInCall(bool inCall) {
+    if (_inCall == inCall) return;
+    _inCall = inCall;
+    _socket?.send({'type': 'hold', 'held': inCall});
+  }
+
   /// Read receipts are only sent while the conversation is on screen.
+  @override
   void setVisible(bool visible) {
-    _visible = visible;
+    super.setVisible(visible);
+    if (visible) _activate();
     if (visible && _unread.isNotEmpty) {
       _unconfirmed.addAll(_unread);
       _unread.clear();
@@ -844,7 +900,8 @@ class DirectMessenger extends Messenger {
 
   @override
   Future<void> sendTyping() async {
-    if (channelOpen || _contactPresent) {
+    _activate();
+    if (transport.channelOpen || _contactPresent) {
       await _sendLive({'kind': 'typing', 'id': 'typing'});
     }
   }
@@ -852,7 +909,7 @@ class DirectMessenger extends Messenger {
   Future<void> _sendLive(Map<String, dynamic> payload) async {
     final envelope = await _session?.encrypt(payload);
     if (envelope == null) return;
-    if (channelOpen) {
+    if (transport.channelOpen) {
       await transport.sendOnChannel(jsonEncode(envelope));
     } else {
       _socket?.send({'type': 'live-e2ee', 'payload': envelope});
@@ -868,7 +925,10 @@ class DirectMessenger extends Messenger {
     DateTime? deliverAt,
     int? part,
   }) async {
-    final envelope = await _session?.encrypt(payload);
+    final envelope = await _session?.encrypt(
+      payload,
+      withCopy: route == _Route.mailbox,
+    );
     if (envelope == null) throw const _TransportClosed();
     if (route == _Route.channel) {
       if (!channelOpen) throw const _TransportClosed();
@@ -894,6 +954,8 @@ class DirectMessenger extends Messenger {
 
   @override
   void onSocketOpen() {
+    _active = true;
+    if (_inCall) _socket?.send(const {'type': 'hold', 'held': true});
     super.onSocketOpen();
     _flushReceipts();
   }
@@ -939,8 +1001,21 @@ class DirectMessenger extends Messenger {
     switch (frame['type']) {
       case 'welcome':
         _contactPresent = (frame['existingPeers'] as int? ?? 0) > 0;
+        _single = frame['single'] == true;
         callbacks.onChanged();
         await transport.onJoined(contactPresent: _contactPresent);
+      case 'devices':
+        _single = frame['single'] == true;
+        pump();
+      case 'active':
+        _active = frame['active'] == true;
+        if (!_active) {
+          await transport.onContactLeft(replaced: true);
+        } else {
+          _contactPresent = (frame['existingPeers'] as int? ?? 0) > 0;
+          await transport.onJoined(contactPresent: _contactPresent);
+        }
+        callbacks.onChanged();
       case 'presence' when frame['event'] == 'joined':
         _contactPresent = true;
         // They may have just installed Peep, or replaced their keys.
@@ -951,6 +1026,19 @@ class DirectMessenger extends Messenger {
         callbacks.onChanged();
       case 'store-ack' || 'unscheduled' || 'schedule-rejected':
         _handleControl(frame);
+      case 'stored'
+          when payload is Map<String, dynamic> &&
+              frame['from'] == vault.username:
+        noteStored(frame['id']);
+        final opened = await openOwnCopy(
+          payload,
+          vault: vault,
+          contact: contact,
+        );
+        // The contact is told about receipts, which mean nothing here.
+        if (opened['kind'] != 'receipt') {
+          handleContent(opened, own: true, stored: frame);
+        }
       case 'stored' when payload is Map<String, dynamic>:
         final opened = await _decrypt(payload, stored: frame);
         if (opened != null) _handlePayload(opened, stored: frame);
@@ -1071,12 +1159,19 @@ class GroupMessenger extends Messenger {
     });
   }
 
-  Future<Map<String, dynamic>> _encrypt(Map<String, dynamic> payload) async => {
-    'kind': 'group-e2ee',
-    'v': 2,
-    'kid': GroupKeyRing.idOf(keys.current),
-    ...await encryptJson(keys.current, {...payload, 'from': vault.username}),
-  };
+  late final Future<OwnCopies> _copies = vault.identity().then(
+    (identity) => OwnCopies(identity, 'group:$groupId'),
+  );
+
+  Future<Map<String, dynamic>> _encrypt(Map<String, dynamic> payload) async {
+    final envelope = {
+      'kind': 'group-e2ee',
+      'v': 2,
+      'kid': keys.currentId,
+      ...await encryptJson(keys.current, {...payload, 'from': vault.username}),
+    };
+    return {...envelope, 'own': await (await _copies).seal(envelope)};
+  }
 
   Iterable<Uint8List> _keysFor(Object? id) =>
       keys.keys.where((key) => id == null || GroupKeyRing.idOf(key) == id);
@@ -1137,12 +1232,12 @@ class GroupMessenger extends Messenger {
         // The server vouches for the connection and the payload for the
         // author, so neither can attribute a message to someone else alone.
         final sender = payload['from'];
-        if (sender is! String ||
-            sender != frame['from'] ||
-            sender == vault.username) {
+        if (sender is! String || sender != frame['from']) {
           throw const CryptoFailure('A group message had the wrong sender.');
         }
-        handleContent(payload, sender: sender, stored: stored);
+        final own = sender == vault.username;
+        if (own) await (await _copies).verify(envelope);
+        handleContent(payload, sender: sender, own: own, stored: stored);
     }
   }
 }

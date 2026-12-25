@@ -23,6 +23,8 @@ pub enum Outgoing {
     Text(String),
     Ping,
     Pong(Vec<u8>),
+    /// Ends the connection.
+    Close,
 }
 
 pub fn accept_key(key: &str) -> String {
@@ -108,6 +110,7 @@ pub async fn write_message(
         Outgoing::Text(text) => (0x1, text.as_bytes()),
         Outgoing::Ping => (0x9, &[]),
         Outgoing::Pong(payload) => (0xa, payload),
+        Outgoing::Close => (0x8, &[]),
     };
     let mut frame = Vec::with_capacity(bytes.len() + 10);
     frame.push(0x80 | opcode);

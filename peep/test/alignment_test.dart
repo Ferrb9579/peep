@@ -9,11 +9,13 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:peep/account/backup.dart';
 import 'package:peep/app/app_lock.dart';
 import 'package:peep/models/peer_models.dart';
 import 'package:peep/storage/encrypted_store.dart';
 import 'package:peep/storage/message_history.dart';
 import 'package:peep/ui/chat_sheets.dart';
+import 'package:peep/ui/device_screens.dart';
 import 'package:peep/ui/lock_screen.dart';
 import 'package:peep/ui/schedule_sheet.dart';
 
@@ -69,6 +71,12 @@ final _sheets = <String, void Function(BuildContext context)>{
     ]),
     nameOf: (_) => 'maya',
     onOpen: (_) {},
+  ),
+  'devices sheet': (context) => showDevices(context, PreviewDevices()),
+  'backup sheet': (context) => showBackupSheet(context, PreviewDevices()),
+  'active backup sheet': (context) => showBackupSheet(
+    context,
+    PreviewDevices()..recoveryKey = RecoveryKey('0123456789ABCDEF' * 2),
   ),
   'schedule sheet': pickScheduleTime,
   'lock dialog': (context) =>
@@ -196,6 +204,7 @@ void main() {
         'details',
         'call',
         'lock',
+        'setup',
         'archive',
         ..._sheets.keys,
       ]) {

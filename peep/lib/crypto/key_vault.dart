@@ -54,6 +54,7 @@ class GroupKeyRing {
   final Set<String> members;
 
   Uint8List get current => keys.first;
+  String get currentId => idOf(current);
 
   static String idOf(Uint8List key) =>
       base64UrlEncode(sha256.convert(key).bytes.sublist(0, 9));
@@ -94,16 +95,72 @@ class KeyVault {
         Error.throwWithStackTrace(error, stack);
       });
 
+  String get _identityKey => 'peep:identity-v2:$username';
+
   Future<IdentityKeys> _loadIdentity() async {
-    final key = 'peep:identity-v2:$username';
-    final stored = await _store.read(key);
-    if (stored != null && stored.isNotEmpty) return IdentityKeys.decode(stored);
+    final stored = await storedIdentity();
+    if (stored != null) return stored;
     final created = await IdentityKeys.generate();
-    await _store.write(key, created.encode());
+    await _store.write(_identityKey, created.encode());
     return created;
   }
 
-  String _contactKey(String contact) => 'peep:contact:$username:$contact';
+  /// The identity on this device, without creating one.
+  Future<IdentityKeys?> storedIdentity() async {
+    final stored = await _store.read(_identityKey);
+    return stored == null || stored.isEmpty
+        ? null
+        : IdentityKeys.decode(stored);
+  }
+
+  /// Uses the identity of the account's other devices from now on.
+  Future<void> adoptIdentity(IdentityKeys identity) async {
+    await _store.write(_identityKey, identity.encode());
+    _identity = Future.value(identity);
+  }
+
+  /// Gives up the account's keys for new ones.
+  Future<void> replaceIdentity() async =>
+      adoptIdentity(await IdentityKeys.generate());
+
+  static const _contactPrefix = 'peep:contact:';
+  static const _groupKeysPrefix = 'peep:group-keys-v3:';
+
+  /// What this account knows about contacts and groups, for its other devices.
+  Future<Map<String, String>> exportRecords() async => {
+    for (final MapEntry(:key, :value) in (await _store.readAll()).entries)
+      if (value.isNotEmpty)
+        for (final prefix in const [_contactPrefix, _groupKeysPrefix])
+          if (key.startsWith('$prefix$username:'))
+            key.replaceFirst('$prefix$username:', prefix): value,
+  };
+
+  /// Adds records from [exportRecords] elsewhere. What this device already
+  /// knows about a contact is kept, unless the copy is [current].
+  Future<void> importRecords(
+    Map<String, String> records, {
+    required bool current,
+  }) async {
+    for (final MapEntry(:key, :value) in records.entries) {
+      if (key.startsWith(_contactPrefix)) {
+        final contact = key.substring(_contactPrefix.length);
+        if (current || await trust(contact) == null) {
+          await _store.write(_contactKey(contact), value);
+        }
+      } else if (key.startsWith(_groupKeysPrefix)) {
+        final group = key.substring(_groupKeysPrefix.length);
+        final ring = GroupKeyRing.fromJson(
+          jsonDecode(value) as Map<String, dynamic>,
+        );
+        final known = await groupKeys(group);
+        if (known == null || known.epoch < ring.epoch) {
+          await saveGroupKeys(group, ring);
+        }
+      }
+    }
+  }
+
+  String _contactKey(String contact) => '$_contactPrefix$username:$contact';
 
   Future<ContactTrust?> trust(String contact) async {
     final json = await _readJson(_contactKey(contact));
@@ -176,7 +233,7 @@ class KeyVault {
       _store.write('peep:sessions-v2:$username:$contact', jsonEncode(value));
 
   Future<GroupKeyRing?> groupKeys(String groupId) async {
-    final json = await _readJson('peep:group-keys-v3:$username:$groupId');
+    final json = await _readJson('$_groupKeysPrefix$username:$groupId');
     if (json != null) return GroupKeyRing.fromJson(json);
     // Before groups could change, they had a single key.
     final stored = await _store.read('peep:group-key-v2:$username:$groupId');

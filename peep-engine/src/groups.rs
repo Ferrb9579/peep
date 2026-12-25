@@ -94,7 +94,7 @@ impl GroupStore {
         })
     }
 
-    pub fn list_for_user(&self, username: &str) -> io::Result<Vec<GroupSummary>> {
+    pub fn list_for_user(&self, username: &str, device: &str) -> io::Result<Vec<GroupSummary>> {
         let connection = self.database.lock()?;
         let Some(current_user_id) = user_id(&connection, username)? else {
             return Ok(Vec::new());
@@ -106,7 +106,8 @@ impl GroupStore {
                          JOIN group_messages ON group_messages.id = message_id
                          WHERE group_deliveries.username = ?2
                            AND group_deliveries.group_id = groups.id
-                           AND silent = 0)
+                           AND device = ?3 AND quiet = 0
+                           AND silent = 0 AND sender != ?2)
                  FROM groups
                  JOIN group_members ON group_members.group_id = groups.id
                  JOIN users AS owners ON owners.id = groups.owner_user_id
@@ -115,7 +116,7 @@ impl GroupStore {
             )
             .map_err(to_io_error)?;
         let rows = statement
-            .query_map(params![current_user_id, username], |row| {
+            .query_map(params![current_user_id, username, device], |row| {
                 Ok(GroupSummary {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -295,7 +296,7 @@ mod tests {
         let database = Database::open(":memory:").unwrap();
         let auth = AuthStore::new(database.clone());
         for name in ["owner", "first", "second"] {
-            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026")
+            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026", "")
                 .unwrap();
         }
         let groups = GroupStore::new(database);
@@ -317,7 +318,7 @@ mod tests {
         assert!(groups.remove_member("first", &id, "second").is_err());
 
         groups.remove_member("owner", &id, "owner").unwrap();
-        let group = &groups.list_for_user("first").unwrap()[0];
+        let group = &groups.list_for_user("first", "").unwrap()[0];
         assert_eq!(
             (group.name.as_str(), group.owner.as_str()),
             ("Summer trip", "first")
@@ -325,7 +326,7 @@ mod tests {
         groups.remove_member("first", &id, "second").unwrap();
         assert!(groups.require_member("second", &id).is_err());
         groups.remove_member("first", &id, "first").unwrap();
-        assert!(groups.list_for_user("first").unwrap().is_empty());
+        assert!(groups.list_for_user("first", "").unwrap().is_empty());
         assert!(groups.members(&id).unwrap().is_empty());
     }
 
@@ -334,7 +335,7 @@ mod tests {
         let database = Database::open(":memory:").unwrap();
         let auth = AuthStore::new(database.clone());
         for name in ["owner", "member", "outsider"] {
-            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026")
+            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026", "")
                 .expect("user should register");
         }
 
@@ -349,11 +350,11 @@ mod tests {
         assert_eq!(created.name, "Backend Team");
         assert_eq!(created.owner, "owner");
         assert_eq!(created.members, ["member", "owner"]);
-        assert_eq!(groups.list_for_user("owner").unwrap().len(), 1);
-        let listed = groups.list_for_user("member").unwrap();
+        assert_eq!(groups.list_for_user("owner", "").unwrap().len(), 1);
+        let listed = groups.list_for_user("member", "").unwrap();
         assert_eq!(listed[0].owner, "owner");
         assert_eq!(listed[0].members, ["member", "owner"]);
-        assert!(groups.list_for_user("outsider").unwrap().is_empty());
+        assert!(groups.list_for_user("outsider", "").unwrap().is_empty());
         assert!(groups.require_member("member", &created.id).is_ok());
         assert_eq!(
             groups
@@ -368,7 +369,7 @@ mod tests {
             .expect_err("unknown member must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(
-            groups.list_for_user("owner").unwrap().len(),
+            groups.list_for_user("owner", "").unwrap().len(),
             1,
             "failed creation must not leave a partial group"
         );

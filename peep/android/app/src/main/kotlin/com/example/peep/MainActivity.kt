@@ -91,7 +91,8 @@ class MainActivity : FlutterActivity() {
                             contact,
                             kid,
                             key,
-                            call.argument<Boolean>("confirmed") == true,
+                            call.argument<String>("handshake"),
+                            call.argument<String>("own"),
                         )
                         result.success(null)
                     }

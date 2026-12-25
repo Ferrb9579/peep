@@ -96,7 +96,7 @@ mod tests {
         let database = Database::open(":memory:").unwrap();
         let auth = AuthStore::new(database.clone());
         for name in ["alice", "bob"] {
-            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026")
+            auth.register(&format!("{name}@example.com"), name, "PeepTest!2026", "")
                 .unwrap();
         }
         let blocks = BlockStore::new(database);

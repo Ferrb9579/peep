@@ -2,14 +2,23 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:peep/account/account_devices.dart';
+import 'package:peep/account/archive.dart';
 import 'package:peep/app/app_lock.dart';
+import 'package:peep/app/app_preferences.dart';
+import 'package:peep/crypto/key_vault.dart';
 import 'package:peep/models/call_session.dart';
 import 'package:peep/models/chat_preferences.dart';
+import 'package:peep/models/device_models.dart';
 import 'package:peep/peer.dart';
+import 'package:peep/services/peep_api.dart';
+import 'package:peep/storage/encrypted_store.dart';
+import 'package:peep/storage/message_history.dart';
 import 'package:peep/media/media_settings.dart';
 import 'package:peep/ui/account_screen.dart';
 import 'package:peep/ui/call_screen.dart';
 import 'package:peep/ui/conversation_screen.dart';
+import 'package:peep/ui/device_screens.dart';
 import 'package:peep/ui/lock_screen.dart';
 import 'package:peep/ui/media_settings_sheet.dart';
 import 'package:peep/ui/message_bubble.dart';
@@ -34,6 +43,51 @@ class PreviewApp extends StatelessWidget {
   );
 }
 
+/// Devices of a sample account, without a server.
+class PreviewDevices extends AccountDevices {
+  PreviewDevices()
+    : super(
+        api: PeepApi(Uri.parse('ws://localhost/ws')),
+        archive: AccountArchive(
+          vault: KeyVault('jordan', store: MemorySecretStore()),
+          history: MessageHistory(
+            registerAttachment: (file) => file,
+            store: MemorySecretStore(),
+          ),
+          preferences: AppPreferences(secrets: MemorySecretStore()),
+        ),
+        onLog: (_) {},
+        onNotice: (_) {},
+        currentGroups: () async => {},
+        saveOpenChat: () async {},
+      ) {
+    setup = DeviceSetup.needed;
+    others = _devices.skip(1).toList();
+    backup = BackupInfo(
+      keyId: '',
+      parts: 1,
+      size: 4210000,
+      createdAt: DateTime.now().subtract(const Duration(days: 1)),
+    );
+  }
+
+  static final _devices = [
+    const LinkedDevice(id: '1', name: 'Firefox on Linux'),
+    LinkedDevice(id: '2', name: 'Android', addedAt: DateTime.now()),
+    LinkedDevice(
+      id: '3',
+      name: 'Windows',
+      lastUsedAt: DateTime.now().subtract(const Duration(days: 3)),
+    ),
+  ];
+
+  @override
+  Future<(List<LinkedDevice>, String)> list() async => (_devices, '1');
+
+  @override
+  Future<void> refreshBackup() async {}
+}
+
 class _Gallery extends StatefulWidget {
   const _Gallery({this.screen});
   final String? screen;
@@ -44,6 +98,7 @@ class _Gallery extends StatefulWidget {
 class _GalleryState extends State<_Gallery> {
   final _controllers = List.generate(7, (_) => TextEditingController());
   final _scroll = ScrollController();
+  final _devices = PreviewDevices();
   late String _screen;
   MediaSettings _settings = MediaSettings.defaults;
   @override
@@ -59,6 +114,7 @@ class _GalleryState extends State<_Gallery> {
       controller.dispose();
     }
     _scroll.dispose();
+    _devices.dispose();
     super.dispose();
   }
 
@@ -214,6 +270,7 @@ class _GalleryState extends State<_Gallery> {
     final now = DateTime.now();
     final chatting = _screen == 'chat' || _screen == 'details';
     final screen = switch (_screen) {
+      'setup' => DeviceSetupScreen(devices: _devices, onSignOut: () {}),
       'lock' => LockScreen(lock: AppLock(), onSignOut: () async {}),
       'account' => Center(
         child: SingleChildScrollView(
@@ -329,6 +386,8 @@ class _GalleryState extends State<_Gallery> {
         onAppearance: (_) {},
         onShowStarred: () {},
         onShowBlocked: () {},
+        onShowDevices: () => showDevices(context, _devices),
+        onShowBackup: () => showBackupSheet(context, _devices),
         onAppLock: () {},
         onChangePassword: (_, _) async => null,
         logs: const ['Preview connection ready'],
@@ -365,6 +424,7 @@ class _GalleryState extends State<_Gallery> {
                     'details',
                     'call',
                     'lock',
+                    'setup',
                   ])
                     TextButton(
                       onPressed: () => setState(() => _screen = screen),

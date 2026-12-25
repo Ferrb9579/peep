@@ -37,6 +37,8 @@ impl Target {
 #[derive(Debug)]
 pub struct Scheduled {
     pub sender: String,
+    /// The device it was written on, which already shows it.
+    pub device: String,
     pub reference: String,
     pub target: Target,
     pub payload: Value,
@@ -114,6 +116,7 @@ impl ScheduleStore {
         target: &Target,
         payload: &Value,
         deliver_at: i64,
+        device: &str,
     ) -> io::Result<()> {
         if reference.is_empty() || reference.len() > MAX_REFERENCE_BYTES {
             return Err(invalid("scheduled message has an invalid reference"));
@@ -138,15 +141,16 @@ impl ScheduleStore {
         connection
             .execute(
                 "INSERT OR REPLACE INTO scheduled_messages
-                     (sender, reference, target, is_group, payload, deliver_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     (sender, reference, target, is_group, payload, deliver_at, device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     sender,
                     reference,
                     target,
                     is_group,
                     payload.to_string(),
-                    deliver_at
+                    deliver_at,
+                    device,
                 ],
             )
             .map_err(to_io_error)?;
@@ -175,7 +179,8 @@ impl ScheduleStore {
         let connection = self.database.lock()?;
         let mut statement = connection
             .prepare_cached(
-                "SELECT sender, reference, target, is_group, payload FROM scheduled_messages
+                "SELECT sender, reference, target, is_group, payload, device
+                 FROM scheduled_messages
                  WHERE deliver_at <= ?1 ORDER BY deliver_at, rowid LIMIT ?2",
             )
             .map_err(to_io_error)?;
@@ -193,6 +198,7 @@ impl ScheduleStore {
                     Scheduled {
                         sender: row.get(0)?,
                         reference: row.get(1)?,
+                        device: row.get(5)?,
                         target: if is_group {
                             Target::Group(target)
                         } else {
@@ -233,11 +239,11 @@ mod tests {
         let now = unix_seconds();
         let bob = Target::Direct("bob".into());
         store
-            .add("alice", "a", &bob, &json!({"n": 1}), now + 60)
+            .add("alice", "a", &bob, &json!({"n": 1}), now + 60, "")
             .unwrap();
         // Uploading again after a lost confirmation must not duplicate it.
         store
-            .add("alice", "a", &bob, &json!({"n": 2}), now + 60)
+            .add("alice", "a", &bob, &json!({"n": 2}), now + 60, "")
             .unwrap();
         assert!(store.due(now).unwrap().is_empty());
         let due = store.due(now + 60).unwrap();
@@ -267,7 +273,7 @@ mod tests {
         assert!(store.due(now).unwrap().is_empty(), "not complete yet");
         upload("new");
         store
-            .add("alice", "file", &bob, &json!("end"), now)
+            .add("alice", "file", &bob, &json!("end"), now, "")
             .unwrap();
         let due = store.due(now).unwrap();
         assert_eq!(due[0].parts, ["new0", "new1", "new2"]);
@@ -280,7 +286,7 @@ mod tests {
 
         store.remove("alice", "file").unwrap();
         store
-            .add("alice", "file", &bob, &json!("end"), now)
+            .add("alice", "file", &bob, &json!("end"), now, "")
             .unwrap();
         assert!(store.due(now).unwrap()[0].parts.is_empty());
     }
@@ -290,7 +296,7 @@ mod tests {
         let store = ScheduleStore::new(Database::open(":memory:").unwrap());
         let now = unix_seconds();
         let group = Target::Group("g".into());
-        let add = |reference: &str, at| store.add("alice", reference, &group, &json!({}), at);
+        let add = |reference: &str, at| store.add("alice", reference, &group, &json!({}), at, "");
         assert!(add("late", now + 2 * MAX_DELAY_SECONDS).is_err());
         assert!(add("", now).is_err());
         for index in 0..MAX_PER_SENDER {

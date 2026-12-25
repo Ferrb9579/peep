@@ -66,6 +66,8 @@ class MessengerHome extends StatefulWidget {
     this.nameOf,
     this.onShowStarred,
     this.onShowBlocked,
+    this.onShowDevices,
+    this.onShowBackup,
     this.appLockEnabled = false,
     this.onAppLock,
   });
@@ -116,6 +118,8 @@ class MessengerHome extends StatefulWidget {
   final String? Function(String conversation)? nameOf;
   final VoidCallback? onShowStarred;
   final VoidCallback? onShowBlocked;
+  final VoidCallback? onShowDevices;
+  final VoidCallback? onShowBackup;
   final bool appLockEnabled;
   final VoidCallback? onAppLock;
 
@@ -650,6 +654,18 @@ class _MessengerHomeState extends State<MessengerHome> {
           title: 'Starred messages',
           onTap: onShowStarred,
         ),
+      if (widget.onShowDevices case final onShowDevices?)
+        _SettingsTile(
+          icon: Icons.devices_rounded,
+          title: 'Devices',
+          onTap: onShowDevices,
+        ),
+      if (widget.onShowBackup case final onShowBackup?)
+        _SettingsTile(
+          icon: Icons.cloud_upload_outlined,
+          title: 'Backup',
+          onTap: onShowBackup,
+        ),
       _sectionLabel('Privacy and account'),
       _SettingsTile(
         icon: Icons.lock_outline_rounded,
@@ -657,8 +673,8 @@ class _MessengerHomeState extends State<MessengerHome> {
         onTap: () => _showSettingsInfo(
           'How Peep protects you',
           'Messages, attachments and group chats are end-to-end encrypted with '
-              'X25519 and post-quantum ML-KEM-768 keys that stay on this '
-              'device.\n\n'
+              'X25519 and post-quantum ML-KEM-768 keys that only your '
+              'devices have.\n\n'
               'One-to-one calls are encrypted between the two devices. Group '
               'call audio and video passes through your Peep server, which '
               'could access it.\n\n'

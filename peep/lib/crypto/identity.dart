@@ -71,7 +71,8 @@ class PublicIdentity {
   }
 }
 
-/// This device's long-term keys, stored as the seeds they expand from.
+/// The account's long-term keys, stored as the seeds they expand from. All of
+/// its devices share them.
 class IdentityKeys {
   IdentityKeys._({
     required this.public,
@@ -104,6 +105,13 @@ class IdentityKeys {
     'x25519': base64Encode(_x25519Seed),
     'mlKem768': base64Encode(_mlKemSeed),
   });
+
+  /// A symmetric key that only this account's devices can derive.
+  Uint8List ownKey(String purpose) => hashFields('peep own key v1', [
+    _x25519Seed,
+    _mlKemSeed,
+    utf8.encode(purpose),
+  ]);
 
   static Future<IdentityKeys> _fromSeeds(
     Uint8List x25519Seed,

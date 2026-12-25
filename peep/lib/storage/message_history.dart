@@ -118,6 +118,93 @@ class MessageHistory {
     return _writes[key] = write.onError((_, _) {});
   }
 
+  /// The stored messages of [username], for the user's other devices. Leaves
+  /// out groups other than [groups], and what only this device can send.
+  Future<Map<String, List<Map<String, dynamic>>>> export(
+    String username, {
+    required Set<String> groups,
+  }) async {
+    final self = username.trim().toLowerCase();
+    final now = DateTime.now();
+    final exported = <String, List<Map<String, dynamic>>>{};
+    for (final storageKey in (await _store.readAll()).keys) {
+      if (!_belongsTo(storageKey, self)) continue;
+      final conversation = storageKey.substring(keyPrefix.length);
+      final parts = conversation.split(':');
+      if (parts.first == 'group' &&
+          !groups.any((id) => id.toLowerCase() == parts.last)) {
+        continue;
+      }
+      await _writes[storageKey];
+      exported[conversation] = [
+        for (final json in await _read(storageKey))
+          if (_fromJson(json, register: false) case final message
+              when !message.isExpired(now) &&
+                  !message.isWaiting &&
+                  message.event == null &&
+                  message.status != MessageStatus.sending)
+            json,
+      ];
+    }
+    return exported;
+  }
+
+  /// Adds messages from [export] elsewhere to a conversation. Where both have
+  /// the same message, the imported one replaces it if [preferImported].
+  Future<void> merge(
+    String conversation,
+    List<Map<String, dynamic>> imported, {
+    required bool preferImported,
+  }) {
+    final key = _storageKey(conversation);
+    if (!key.startsWith('${keyPrefix}dm:') &&
+        !key.startsWith('${keyPrefix}group:')) {
+      return Future.value();
+    }
+    final write = (_writes[key] ?? Future.value()).then((_) async {
+      final messages = [
+        for (final json in await _read(key)) _fromJson(json, register: false),
+      ];
+      final places = {
+        for (final (index, message) in messages.indexed)
+          (message.isLocal, message.sender, message.id): index,
+      };
+      for (final json in imported) {
+        final message = _fromJson(json, register: false);
+        final known = message.id == null
+            ? null
+            : places[(message.isLocal, message.sender, message.id)];
+        if (known == null) {
+          // Notices have no id.
+          if (message.id != null ||
+              !messages.any(
+                (other) =>
+                    other.id == null &&
+                    other.text == message.text &&
+                    other.sentAt == message.sentAt,
+              )) {
+            messages.add(message);
+          }
+        } else if (preferImported) {
+          messages[known] = message;
+        }
+      }
+      await _write(key, _inOrder(messages));
+    });
+    _writes[key] = write.onError((_, _) {});
+    return write;
+  }
+
+  /// Sorts by time without swapping messages sent at the same moment.
+  static List<ChatMessage> _inOrder(List<ChatMessage> messages) {
+    final indexed = messages.indexed.toList()
+      ..sort((a, b) {
+        final order = a.$2.sentAt.compareTo(b.$2.sentAt);
+        return order != 0 ? order : a.$1.compareTo(b.$1);
+      });
+    return [for (final (_, message) in indexed) message];
+  }
+
   Future<List<StoredConversation>> listDirect(String username) async {
     final self = username.trim().toLowerCase();
     final now = DateTime.now();

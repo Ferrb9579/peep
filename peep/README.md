@@ -3,7 +3,8 @@
 Peep is a Flutter messaging and calling application with a Rust signaling and
 media server. It supports username-based accounts, direct and group conversations
 with post-quantum end-to-end encryption, encrypted attachments and voice messages, calls,
-screen sharing, and Android notifications with inline replies.
+screen sharing, several devices per account, encrypted backups, and Android
+notifications with inline replies.
 
 ## Run locally
 
@@ -60,14 +61,54 @@ The client accepts `--dart-define` values `PEEP_STUN_URLS`, `PEEP_TURN_URL`,
 `PEEP_TURN_USERNAME` and `PEEP_TURN_CREDENTIAL`. Without a TURN server, direct calls
 can fail between two restrictive networks; messages still arrive through the engine.
 
+## Devices and backups
+
+An account can be used on up to ten devices. The engine never has the account's
+keys, so after signing in, a new device asks where to get them:
+
+- **Use another device** shows a 12-character code. Enter it on a device you
+  already use, under **Settings → Devices → Link a device**, and that device hands
+  over the keys, chats, files and settings, encrypted. The code is valid for ten
+  minutes and is what lets the two devices recognize each other, so only enter one
+  you see on a device of your own.
+- **Restore from backup** needs the 32-character recovery key.
+- **Start fresh** makes new keys. It signs out the other devices, earlier messages
+  cannot be read, and contacts are asked to accept the new key.
+
+Messages you send, receive and read then show up on every linked device; one that
+was closed catches up on a chat when it is opened. Calls ring on the device where
+that chat was used last. **Settings → Devices** also signs out other devices.
+
+**Settings → Backup** stores an encrypted copy of the same contents on the engine
+and renews it once a day while Peep is used. The recovery key is made on the device
+and never sent. Without it, nobody can open the backup.
+
+- Pins, mutes, stars, deleting only for yourself and accepted contact keys are
+  copied when a device is linked, but later changes stay on the device.
+- Backups and linking leave out the oldest files once files exceed about 40 MB. In
+  a browser, storage is smaller and the oldest files are dropped sooner.
+- The engine keeps messages for a device that stays closed for up to 30 days.
+- Messages from contacts who still use a version without this support cannot be
+  read on a newly linked device. Update the engine and all clients together.
+
 ## Encryption
 
-Each device holds an identity key pair for X25519 and ML-KEM-768 (FIPS 203); the
-engine only stores the public halves. Session keys mix an ephemeral X25519 exchange,
+Each account has an identity key pair for X25519 and ML-KEM-768 (FIPS 203), shared
+by its own devices; the engine only stores the public halves. Session keys mix an ephemeral X25519 exchange,
 a static X25519 exchange that authenticates the sender, and an ML-KEM-768
 encapsulation, through HKDF-SHA-256. An attacker who records traffic today must
 break both X25519 and ML-KEM to read it later. Payloads use AES-256-GCM. A group's
 key is sealed the same way for each member.
+
+Every device writes with session keys of its own, and each message carries the key
+exchange, so any device of the recipient can read it. A second, separate seal gives
+the sender's other devices the key of that one message, and proves to them that it
+came from the account.
+
+To link a device, the new one publishes a one-time X25519 and ML-KEM-768 key that is
+authenticated with the code. The code itself is stretched with a deliberately slow
+function and also goes into the key that protects the transfer. A backup is
+encrypted in parts with AES-256-GCM under a key derived from the 160-bit recovery key.
 
 The first key seen for a contact is trusted. If it changes, messages pause until
 you review and accept the new one. Tap the lock in a chat to compare **safety
@@ -93,8 +134,9 @@ What this does not do:
   photograph a message first, and the server keeps undelivered ones for 30 days.
 - App lock hides Peep from someone holding your unlocked device. It does not add
   encryption to what is stored.
-- One device per account: signing in on another device replaces the key, and that
-  device cannot read earlier messages.
+- A device that you sign out receives nothing more, but keeps what it has,
+  including the account's keys. If it was stolen, change your password, then sign
+  in on a new device and choose **Start fresh** to replace the keys.
 - The ML-KEM code is a pure Dart package that has not been independently audited.
   `test/crypto_test.dart` checks it against vectors from another implementation.
 
@@ -204,6 +246,7 @@ rather than editing codec lists in SDP.
 - `lib/main.dart`: chooses the screen to show and owns the text fields.
 - `lib/app/`: the controller for the session, open conversation and calls, app
   lock, and remembered preferences.
+- `lib/account/`: linked devices, backups, and the archive both are made of.
 - `lib/crypto/`: identities, key exchange, sessions, and contact trust.
 - `lib/messaging/`: platform-independent messaging: queueing, delivery, receipts,
   attachments, group keys, and reconnection.
@@ -217,7 +260,7 @@ rather than editing codec lists in SDP.
 - `lib/models/call_session.dart`: call outcomes, direction, and duration tracking.
 - `lib/storage/`: secure local message-history storage.
 - `../peep-engine/src/`: HTTP and WebSocket front end, stores for accounts, groups,
-  keys, blocks, mailboxes and scheduled messages, and the SFU.
+  keys, devices, backups, blocks, mailboxes and scheduled messages, and the SFU.
 - `android/app/src/main/kotlin/`: notifications, inline replies, and screen sharing.
 
 Keep native, web, and stub APIs aligned when changing platform-facing features.
@@ -234,8 +277,8 @@ flutter build web --release
 flutter build apk --debug
 ```
 
-`test/engine_test.dart` runs two real clients against the engine binary built above
-and is skipped if it is missing. `test/alignment_test.dart` measures
+`test/engine_test.dart` and `test/devices_test.dart` run real clients against the
+engine binary built above and are skipped if it is missing. `test/alignment_test.dart` measures
 whether icons and the text beside them line up on every screen and sheet, so add new
 ones there. Other tests cover encryption, inbox navigation/search, group-creation errors, account
 validation, call participants, the composer, media presets, codec fallbacks, and

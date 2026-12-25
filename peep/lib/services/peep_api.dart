@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../crypto/identity.dart';
+import '../models/device_models.dart';
 import '../models/peer_models.dart';
 
 /// A request the server answered with an error, or could not be reached for.
@@ -16,6 +17,9 @@ class ApiException implements Exception {
   final int? statusCode;
 
   bool get isUnauthorized => statusCode == 401;
+
+  /// Another device of this account got there first.
+  bool get isConflict => statusCode == 409;
 
   @override
   String toString() => message;
@@ -33,8 +37,10 @@ class PeepApi {
     required String email,
     required String username,
     required String password,
+    String device = '',
   }) async => AuthSession.fromJson(
     await post('/api/register', {
+      'device': device,
       'email': email,
       'username': username,
       'password': password,
@@ -44,8 +50,13 @@ class PeepApi {
   Future<AuthSession> signIn({
     required String username,
     required String password,
+    String device = '',
   }) async => AuthSession.fromJson(
-    await post('/api/login', {'username': username, 'password': password}),
+    await post('/api/login', {
+      'device': device,
+      'username': username,
+      'password': password,
+    }),
   );
 
   /// Throws an unauthorized [ApiException] when the session has ended.
@@ -61,8 +72,88 @@ class PeepApi {
     'newPassword': replacement,
   });
 
-  Future<void> publishIdentity(PublicIdentity identity) =>
-      post('/api/identity-key/update', {'publicKey': identity.encode()});
+  /// Shows the server that this device has the account's keys, which makes it
+  /// receive messages. Fails with a conflict if the account uses other keys,
+  /// unless told to [replace] them, which signs out all other devices.
+  Future<void> publishIdentity(
+    PublicIdentity identity, {
+    bool replace = false,
+  }) => post('/api/identity-key/update', {
+    'publicKey': identity.encode(),
+    'replace': replace,
+  });
+
+  /// This account's devices, and the id of this one.
+  Future<(List<LinkedDevice>, String)> listDevices() async {
+    final response = await post('/api/devices/list');
+    return (
+      _list(response, 'devices', LinkedDevice.fromJson),
+      response['current'] as String,
+    );
+  }
+
+  Future<void> removeDevice(String device) =>
+      post('/api/devices/remove', {'device': device});
+
+  /// Asks this account's other devices for its keys.
+  Future<void> requestLink(String request) =>
+      post('/api/link/start', {'request': request});
+
+  /// Returns null until another device has answered.
+  Future<String?> linkAnswer() async =>
+      (await post('/api/link/status'))['answer'] as String?;
+
+  Future<String> fetchLinkPart(int part) async =>
+      (await post('/api/link/fetch', {'part': part}))['data'] as String;
+
+  Future<void> finishLink() => post('/api/link/finish');
+
+  /// Devices waiting to be linked, with the request each of them made.
+  Future<List<(LinkedDevice, String)>> pendingLinks() async => _list(
+    await post('/api/link/pending'),
+    'requests',
+    (json) => (
+      LinkedDevice(id: json['device'] as String, name: json['name'] as String),
+      json['request'] as String,
+    ),
+  );
+
+  Future<void> acceptLink(String device) =>
+      post('/api/link/accept', {'device': device});
+
+  Future<void> uploadLinkPart(String device, int part, String data) =>
+      post('/api/link/part', {'device': device, 'part': part, 'data': data});
+
+  Future<void> answerLink(String device, String answer) =>
+      post('/api/link/answer', {'device': device, 'answer': answer});
+
+  Future<BackupInfo?> backupStatus() async =>
+      switch ((await post('/api/backup/status'))['backup']) {
+        final Map<String, dynamic> backup => BackupInfo.fromJson(backup),
+        _ => null,
+      };
+
+  Future<void> uploadBackupPart(String upload, int part, String data) =>
+      post('/api/backup/part', {'upload': upload, 'part': part, 'data': data});
+
+  Future<void> commitBackup(
+    String upload, {
+    required int parts,
+    required String keyId,
+  }) => post('/api/backup/commit', {
+    'upload': upload,
+    'parts': parts,
+    'keyId': keyId,
+  });
+
+  Future<String> fetchBackupPart(BackupInfo backup, int part) async =>
+      (await post('/api/backup/fetch', {
+            'createdAt': backup.createdAt.millisecondsSinceEpoch ~/ 1000,
+            'part': part,
+          }))['data']
+          as String;
+
+  Future<void> deleteBackup() => post('/api/backup/delete');
 
   /// Returns null when the account has not published a post-quantum identity.
   Future<PublicIdentity?> fetchIdentity(String username) async {
@@ -134,11 +225,17 @@ class PeepApi {
     String groupId,
     Map<String, String> envelopes, {
     required int epoch,
+    required String keyId,
   }) => post('/api/groups/key-envelopes/update', {
     'groupId': groupId,
     'envelopes': [
       for (final MapEntry(:key, :value) in envelopes.entries)
-        {'username': key, 'encryptedKey': value, 'epoch': epoch},
+        {
+          'username': key,
+          'encryptedKey': value,
+          'epoch': epoch,
+          'keyId': keyId,
+        },
     ],
   });
 

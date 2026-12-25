@@ -110,8 +110,8 @@ class _SecuritySheetState extends State<SecuritySheet> {
             Text(
               _changed
                   ? '${widget.contact} has a different key than before. That '
-                        'happens when someone reinstalls Peep or signs in on '
-                        'another device, but it could also mean someone is '
+                        'happens when someone sets up Peep again without their '
+                        'old keys, but it could also mean someone is '
                         'intercepting your messages. Messages are paused until '
                         'you accept the new key.'
                   : 'Messages with ${widget.contact} are protected by X25519 '

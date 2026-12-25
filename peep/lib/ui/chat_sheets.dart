@@ -7,7 +7,7 @@ import 'interaction_feedback.dart';
 import 'peep_theme.dart';
 import 'time_format.dart';
 
-Future<T?> _showSheet<T>(BuildContext context, WidgetBuilder builder) =>
+Future<T?> showPeepSheet<T>(BuildContext context, WidgetBuilder builder) =>
     showModalBottomSheet<T>(
       context: context,
       useSafeArea: true,
@@ -16,8 +16,13 @@ Future<T?> _showSheet<T>(BuildContext context, WidgetBuilder builder) =>
       builder: builder,
     );
 
-class _SheetBody extends StatelessWidget {
-  const _SheetBody({required this.title, required this.children, this.note});
+class SheetBody extends StatelessWidget {
+  const SheetBody({
+    super.key,
+    required this.title,
+    required this.children,
+    this.note,
+  });
 
   final String title;
   final String? note;
@@ -161,6 +166,7 @@ class _TextDialogState extends State<_TextDialog> {
       decoration: InputDecoration(
         labelText: widget.label,
         helperText: widget.helper,
+        helperMaxLines: 4,
         errorText: _problem,
         errorMaxLines: 3,
       ),
@@ -183,9 +189,9 @@ Future<void> showTimerSheet(
   BuildContext context, {
   required Duration? chosen,
   required ValueChanged<Duration?> onChosen,
-}) => _showSheet(
+}) => showPeepSheet(
   context,
-  (context) => _SheetBody(
+  (context) => SheetBody(
     title: 'Disappearing messages',
     note:
         'New messages in this chat are erased from everyone’s device this '
@@ -211,9 +217,9 @@ Future<({String? contact, GroupSummary? group})?> pickForwardTarget(
   BuildContext context, {
   required List<String> contacts,
   required List<GroupSummary> groups,
-}) => _showSheet(
+}) => showPeepSheet(
   context,
-  (context) => _SheetBody(
+  (context) => SheetBody(
     title: 'Forward to',
     children: [
       if (contacts.isEmpty && groups.isEmpty)
@@ -240,11 +246,11 @@ Future<void> showBlockedPeople(
   required Listenable changes,
   required Set<String> Function() blocked,
   required ValueChanged<String> onUnblock,
-}) => _showSheet(
+}) => showPeepSheet(
   context,
   (context) => ListenableBuilder(
     listenable: changes,
-    builder: (context, _) => _SheetBody(
+    builder: (context, _) => SheetBody(
       title: 'Blocked people',
       note: 'They cannot message or call you, and are not told about it.',
       children: [
@@ -276,14 +282,14 @@ Future<void> showGroupInfo(
   required Future<String?> Function(List<String> members) onAdd,
   required Future<String?> Function(String member) onRemove,
   required VoidCallback onLeave,
-}) => _showSheet(
+}) => showPeepSheet(
   context,
   (context) => ListenableBuilder(
     listenable: changes,
     builder: (context, _) {
       final current = group();
       if (current == null) {
-        return const _SheetBody(
+        return const SheetBody(
           title: 'Group',
           children: [ListTile(title: Text('This group is no longer open.'))],
         );
@@ -291,7 +297,7 @@ Future<void> showGroupInfo(
       final owned = current.owner == username;
       final members = [...current.members]
         ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-      return _SheetBody(
+      return SheetBody(
         title: current.name,
         children: [
           ListTile(
@@ -450,11 +456,11 @@ Future<void> showStarredMessages(
   required Future<List<FoundMessage>> messages,
   required String? Function(String conversation) nameOf,
   required ValueChanged<FoundMessage> onOpen,
-}) => _showSheet(
+}) => showPeepSheet(
   context,
   (context) => FutureBuilder(
     future: messages,
-    builder: (context, result) => _SheetBody(
+    builder: (context, result) => SheetBody(
       title: 'Starred messages',
       children: [
         if (result.hasError)

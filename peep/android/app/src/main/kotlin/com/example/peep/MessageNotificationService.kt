@@ -23,6 +23,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URI
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
@@ -68,8 +69,8 @@ class MessageNotificationService : Service() {
         }
 
         /**
-         * Remembers a session key for previews. Only the one marked current,
-         * which the contact has confirmed, is used to encrypt replies.
+         * Remembers a session key for previews. The one that comes with its
+         * [handshake] and the key for [own] copies also encrypts replies.
          */
         @Synchronized
         fun cacheConversationKey(
@@ -77,7 +78,8 @@ class MessageNotificationService : Service() {
             contact: String,
             kid: String,
             key: String,
-            confirmed: Boolean,
+            handshake: String?,
+            own: String?,
         ) {
             val preferences = securePreferences(context)
             val stored = readSessionKeys(preferences, contact)
@@ -86,11 +88,15 @@ class MessageNotificationService : Service() {
             val kept = previous.keys().asSequence().filter { it != kid }.toList()
             for (id in kept.takeLast(MAX_SESSION_KEYS - 1)) keys.put(id, previous.getString(id))
             keys.put(kid, key)
-            val current = if (confirmed) kid else stored.optString("current")
+            val reply = if (handshake != null && own != null) {
+                JSONObject().put("kid", kid).put("handshake", handshake).put("own", own)
+            } else {
+                stored.optJSONObject("reply")
+            }
             preferences.edit()
                 .putString(
                     "$SESSION_KEYS_PREFIX${contact.lowercase()}",
-                    JSONObject().put("keys", keys).put("current", current).toString(),
+                    JSONObject().put("keys", keys).put("reply", reply).toString(),
                 )
                 .apply()
         }
@@ -208,8 +214,13 @@ class MessageNotificationService : Service() {
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val event = runCatching { JSONObject(text) }.getOrNull() ?: return
-                    if (event.optString("type") != "mailbox-ready") return
                     val sender = event.optString("from").trim()
+                    if (event.optString("type") == "mailbox-read" && sender.isNotEmpty()) {
+                        // Read on another of the user's devices.
+                        getSystemService(NotificationManager::class.java)
+                            .cancel(messageNotificationId(sender))
+                    }
+                    if (event.optString("type") != "mailbox-ready") return
                     if (sender.isNotEmpty() && !isMuted(sender)) {
                         Log.d(LOG_TAG, "Mailbox event received.")
                         refreshMailbox(sender)
@@ -478,36 +489,54 @@ class MessageNotificationService : Service() {
         val token = authToken ?: return null
         val account = username ?: return null
         val session = readSessionKeys(preferences(), recipient)
-        val kid = session.optString("current").takeIf { it.isNotEmpty() } ?: return null
+        val reply = session.optJSONObject("reply") ?: return null
+        val kid = reply.getString("kid")
         val key = session.getJSONObject("keys").getString(kid)
-        val random = SecureRandom()
-        val iv = ByteArray(12).also(random::nextBytes)
-        val id = ByteArray(12).also(random::nextBytes)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(
-            Cipher.ENCRYPT_MODE,
-            SecretKeySpec(Base64.getDecoder().decode(key), "AES"),
-            GCMParameterSpec(128, iv),
-        )
+        val id = ByteArray(12).also(SecureRandom()::nextBytes)
         val message = JSONObject()
             .put("kind", "chat")
             .put("id", Base64.getUrlEncoder().encodeToString(id))
             .put("text", text)
             .put("sentAt", Instant.now().toString())
             .put("from", account)
-        val sealed = cipher.doFinal(message.toString().toByteArray())
+        val sealed = seal(key, message)
+        val digest = MessageDigest.getInstance("SHA-256").digest(
+            "$kid.${sealed.getString("iv")}.${sealed.getString("ciphertext")}".toByteArray(),
+        )
+        // Lets the user's own devices, and only those, trust this as theirs.
+        val own = seal(
+            reply.getString("own"),
+            JSONObject()
+                .put("digest", Base64.getEncoder().encodeToString(digest))
+                .put("key", key),
+        )
         return JSONObject()
             .put("token", token)
             .put("contact", recipient)
             .put(
                 "payload",
-                JSONObject()
+                sealed
                     .put("kind", "e2ee")
                     .put("v", 2)
                     .put("kid", kid)
-                    .put("iv", Base64.getEncoder().encodeToString(iv))
-                    .put("ciphertext", Base64.getEncoder().encodeToString(sealed)),
+                    .put("handshake", JSONObject(reply.getString("handshake")))
+                    .put("own", own),
             )
+    }
+
+    /** Encrypts [content] the way the app does, into `iv` and `ciphertext`. */
+    private fun seal(key: String, content: JSONObject): JSONObject {
+        val iv = ByteArray(12).also(SecureRandom()::nextBytes)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(Base64.getDecoder().decode(key), "AES"),
+            GCMParameterSpec(128, iv),
+        )
+        val sealed = cipher.doFinal(content.toString().toByteArray())
+        return JSONObject()
+            .put("iv", Base64.getEncoder().encodeToString(iv))
+            .put("ciphertext", Base64.getEncoder().encodeToString(sealed))
     }
 
     private fun replyNotSent(contact: String) =

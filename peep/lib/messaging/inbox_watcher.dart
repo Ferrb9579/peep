@@ -7,6 +7,7 @@ class InboxWatcher {
     required this.api,
     required this.onActivity,
     required this.onSessionEnded,
+    this.onLinkRequested,
     SocketConnector? connector,
   }) {
     _socket = ReconnectingSocket(
@@ -16,10 +17,13 @@ class InboxWatcher {
       connector: connector,
       // Anything may have arrived while disconnected, so refresh on welcome.
       onFrame: (frame) {
+        if (frame['type'] == 'link-requested') onLinkRequested?.call();
         if (const {
           'welcome',
           'mailbox-ready',
           'group-mailbox-ready',
+          'mailbox-synced',
+          'mailbox-read',
           'group-changed',
         }.contains(frame['type'])) {
           onActivity();
@@ -32,6 +36,9 @@ class InboxWatcher {
   final PeepApi api;
   final void Function() onActivity;
   final void Function() onSessionEnded;
+
+  /// Another device wants this account's keys.
+  final void Function()? onLinkRequested;
   late final ReconnectingSocket _socket;
 
   void reconnect() => _socket.reconnect();

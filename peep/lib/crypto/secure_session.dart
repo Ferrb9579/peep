@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'identity.dart';
 import 'key_exchange.dart';
 import 'key_vault.dart';
+import 'own_copies.dart';
 
 /// Raised when a handshake was made with keys other than the trusted ones.
 class IdentityMismatch extends CryptoFailure {
@@ -31,10 +32,8 @@ class _SessionKey {
   /// Fingerprint of the contact key this session was agreed with.
   final String peer;
 
-  /// Attached to every message until the contact proves they have the key.
-  Map<String, dynamic>? handshake;
-
-  bool get confirmed => handshake == null;
+  /// Set for sessions this device started, which are the ones it may use.
+  final Map<String, dynamic>? handshake;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -51,11 +50,21 @@ class _SessionKey {
   );
 }
 
+/// What Android needs, besides the message key, to reply from a notification.
+class ReplyKeys {
+  const ReplyKeys({required this.handshake, required this.own});
+
+  final Map<String, dynamic> handshake;
+  final Uint8List own;
+}
+
+typedef KeyListener = void Function(DerivedKey key, {ReplyKeys? reply});
+
 /// Encrypts one direct conversation.
 ///
-/// The first message carries the handshake, so a conversation can start while
-/// the contact is offline. If both people start at once, each keeps both keys
-/// and they converge on the one with the lower identifier.
+/// Each device writes with a key it agreed on by itself, and attaches the
+/// handshake to every message. So a conversation can start while the contact
+/// is offline, and any of their devices can read any message.
 class SecureSession {
   SecureSession({
     required this.vault,
@@ -65,35 +74,41 @@ class SecureSession {
     this.onKey,
   });
 
-  static const _maxKeys = 8;
+  static const _maxKeys = 16;
 
   final KeyVault vault;
   final String contact;
   final IdentityKeys identity;
   final PublicIdentity peer;
 
-  /// Lets Android decrypt previews ([confirmed] keys may also send replies).
-  final void Function(DerivedKey key, {required bool confirmed})? onKey;
+  /// Lets Android decrypt previews, and send replies with the current key.
+  final KeyListener? onKey;
+
+  late final _own = OwnCopies(identity, 'dm:$contact');
 
   final List<_SessionKey> _keys = [];
   _SessionKey? _current;
   Future<void>? _loading;
   Future<void> _tail = Future.value();
 
-  Future<Map<String, dynamic>> encrypt(Map<String, dynamic> payload) =>
-      _exclusive(() async {
-        final session = _current ?? await _start();
-        return {
-          'kind': 'e2ee',
-          'v': 2,
-          'kid': session.id,
-          ...await encryptJson(session.bytes, {
-            ...payload,
-            'from': vault.username,
-          }),
-          'handshake': ?session.handshake,
-        };
-      });
+  /// With [withCopy], the user's other devices can read the message too.
+  Future<Map<String, dynamic>> encrypt(
+    Map<String, dynamic> payload, {
+    bool withCopy = false,
+  }) => _exclusive(() async {
+    final session = _current ?? await _start();
+    final envelope = {
+      'kind': 'e2ee',
+      'v': 2,
+      'kid': session.id,
+      ...await encryptJson(session.bytes, {...payload, 'from': vault.username}),
+      'handshake': session.handshake,
+    };
+    return {
+      ...envelope,
+      if (withCopy) 'own': await _own.seal(envelope, messageKey: session.bytes),
+    };
+  });
 
   Future<Map<String, dynamic>> decrypt(Map<String, dynamic> envelope) =>
       _exclusive(() async {
@@ -119,7 +134,11 @@ class SecureSession {
         if (payload['from'] != contact) {
           throw const CryptoFailure('A message had the wrong sender.');
         }
-        await _received(session, isNew: known == null);
+        if (known == null) {
+          _keys.add(session);
+          await _save();
+          onKey?.call(DerivedKey(id: session.id, bytes: session.bytes));
+        }
         return payload;
       });
 
@@ -149,7 +168,7 @@ class SecureSession {
     _keys.add(session);
     _current = session;
     await _save();
-    onKey?.call(key, confirmed: false);
+    onKey?.call(key, reply: _replyKeys(session));
     return session;
   }
 
@@ -170,26 +189,9 @@ class SecureSession {
     return _SessionKey(id: id, bytes: key.bytes, peer: peer.fingerprint);
   }
 
-  Future<void> _received(_SessionKey session, {required bool isNew}) async {
-    final current = _current;
-    if (isNew) {
-      _keys.add(session);
-      if (current == null ||
-          current.confirmed ||
-          session.id.compareTo(current.id) < 0) {
-        _current = session;
-      }
-    } else if (session.confirmed) {
-      return;
-    }
-    // Hearing back under our own key proves the contact completed it.
-    session.handshake = null;
-    await _save();
-    onKey?.call(
-      DerivedKey(id: session.id, bytes: session.bytes),
-      confirmed: identical(session, _current),
-    );
-  }
+  ReplyKeys? _replyKeys(_SessionKey key) => identical(key, _current)
+      ? ReplyKeys(handshake: key.handshake!, own: _own.key)
+      : null;
 
   Future<void> _load() async {
     final json = await vault.readSessions(contact);
@@ -199,10 +201,11 @@ class SecureSession {
       final key = _SessionKey.fromJson(entry);
       if (key.peer != peer.fingerprint) continue;
       _keys.add(key);
-      if (key.id == json['current']) _current = key;
+      // Earlier versions could also settle on a key the contact started.
+      if (key.id == json['current'] && key.handshake != null) _current = key;
       onKey?.call(
         DerivedKey(id: key.id, bytes: key.bytes),
-        confirmed: identical(key, _current) && key.confirmed,
+        reply: _replyKeys(key),
       );
     }
   }
@@ -217,4 +220,20 @@ class SecureSession {
       'keys': [for (final key in _keys) key.toJson()],
     });
   }
+}
+
+/// Opens a message to [contact] that the user wrote on another device.
+Future<Map<String, dynamic>> openOwnCopy(
+  Map<String, dynamic> envelope, {
+  required KeyVault vault,
+  required String contact,
+}) async {
+  final copies = OwnCopies(await vault.identity(), 'dm:$contact');
+  final key = await copies.verify(envelope);
+  if (key == null) throw const CryptoFailure('A copy had no message key.');
+  final payload = await decryptJson(key, envelope);
+  if (payload['from'] != vault.username) {
+    throw const CryptoFailure('A copy had the wrong sender.');
+  }
+  return payload;
 }

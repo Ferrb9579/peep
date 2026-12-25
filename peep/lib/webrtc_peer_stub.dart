@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 
 import 'crypto/key_exchange.dart' show DerivedKey;
+import 'crypto/secure_session.dart' show ReplyKeys;
 import 'media/media_settings.dart';
 import 'messaging/messenger.dart';
 import 'models/peer_models.dart';
@@ -29,12 +30,14 @@ Widget buildPlatformMediaView(String viewType, {bool mirror = true}) {
   return const SizedBox.shrink();
 }
 
+String? get browserName => null;
+
 Future<void> muteNotifications(Set<String> contacts) async {}
 
 Future<void> cacheNotificationKey(
   String contact,
   DerivedKey key, {
-  required bool confirmed,
+  ReplyKeys? reply,
 }) async {}
 
 Future<AttachmentData?> pickAttachment({bool media = false}) async => null;
@@ -141,7 +144,7 @@ class PeerClient extends _UnsupportedMedia implements PeerTransport {
   @override
   Future<void> onJoined({required bool contactPresent}) async {}
   @override
-  Future<void> onContactLeft() async {}
+  Future<void> onContactLeft({bool replaced = false}) async {}
   @override
   Future<void> onSignal(Map<String, dynamic> signal) async {}
   @override

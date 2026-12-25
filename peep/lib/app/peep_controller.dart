@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../account/account_devices.dart';
+import '../account/archive.dart';
 import '../crypto/key_vault.dart';
 import '../media/media_settings.dart';
 import '../messaging/group_keys.dart';
@@ -94,8 +96,6 @@ class PeepController extends ChangeNotifier {
   InboxWatcher? _inbox;
   DirectMessenger? _directMessenger;
   GroupMessenger? _groupMessenger;
-  bool _identityPublished = false;
-  Future<void>? _publishing;
   final Set<String> _sharedGroups = {};
   bool _refreshing = false;
   bool _refreshAgain = false;
@@ -109,6 +109,9 @@ class PeepController extends ChangeNotifier {
   Timer? _purgeTimer;
 
   AuthSession? session;
+
+  /// This account's devices and backup; null while signed out.
+  AccountDevices? devices;
   OpenConversation? conversation;
   PeerStatus status = PeerStatus.idle;
   MediaSettings mediaSettings = MediaSettings.defaults;
@@ -152,7 +155,7 @@ class PeepController extends ChangeNotifier {
       final saved = await _preferences.loadSession();
       if (saved == null) return null;
       final (server, restored) = saved;
-      await _begin(server, restored);
+      await _begin(server, restored, setUpBefore: true);
       return server;
     } catch (error) {
       log('Could not restore the previous session: $error');
@@ -166,9 +169,12 @@ class PeepController extends ChangeNotifier {
     required String username,
     required String password,
   }) async {
-    final created = await PeepApi(
-      server,
-    ).register(email: email, username: username, password: password);
+    final created = await PeepApi(server).register(
+      email: email,
+      username: username,
+      password: password,
+      device: thisDeviceName,
+    );
     await _saveSession(server, created);
     await _begin(server, created);
   }
@@ -180,7 +186,7 @@ class PeepController extends ChangeNotifier {
   }) async {
     final opened = await PeepApi(
       server,
-    ).signIn(username: username, password: password);
+    ).signIn(username: username, password: password, device: thisDeviceName);
     await _saveSession(server, opened);
     await _begin(server, opened);
   }
@@ -193,12 +199,21 @@ class PeepController extends ChangeNotifier {
     }
   }
 
-  Future<void> _begin(Uri server, AuthSession opened) async {
-    final vault = _vault = KeyVault(opened.username);
+  Future<void> _begin(
+    Uri server,
+    AuthSession opened, {
+    bool setUpBefore = false,
+  }) async {
+    _vault = KeyVault(opened.username);
     session = opened;
     chatPreferences = const ChatPreferences();
-    _useServer(server, opened);
     log('Signed in.');
+    await _useServer(server, opened, setUpBefore: setUpBefore);
+  }
+
+  /// Loads what this device knows about the account.
+  Future<void> _loadStored(AuthSession opened) async {
+    final vault = _vault;
     try {
       final chosen = await _preferences.loadChatPreferences(opened.username);
       if (!identical(_vault, vault)) return;
@@ -245,12 +260,62 @@ class PeepController extends ChangeNotifier {
     }
   }
 
-  void _useServer(Uri server, AuthSession session) {
+  Future<void> _useServer(
+    Uri server,
+    AuthSession session, {
+    required bool setUpBefore,
+  }) async {
     final api = _api = PeepApi(server, token: session.token);
+    _stopListening();
+    devices?.dispose();
+    late final AccountDevices own;
+    own = devices = AccountDevices(
+      api: api,
+      archive: AccountArchive(
+        vault: _vault!,
+        history: _history,
+        preferences: _preferences,
+      ),
+      onLog: log,
+      onNotice: _notice,
+      currentGroups: () async => {
+        for (final group in await api.listGroups()) group.id,
+      },
+      saveOpenChat: () async {
+        if (conversation case final open?) await _save(open);
+      },
+    )..addListener(() => _followSetup(own, server));
+    await own.check(setUpBefore: setUpBefore);
+  }
+
+  /// Receives messages while, and only while, this device is set up.
+  void _followSetup(AccountDevices own, Uri server) {
+    if (!identical(own, devices)) return;
+    final ready = own.setup == DeviceSetup.ready;
+    if (ready && _inbox == null) {
+      _listen(server);
+      unawaited(_loadStored(session!));
+    } else if (!ready && _inbox != null) {
+      _stopListening();
+      unawaited(closeConversation());
+    }
+    _changed();
+  }
+
+  void _stopListening() {
     _inbox?.dispose();
+    _inbox = null;
+  }
+
+  void _listen(Uri server) {
+    final api = _api!;
     _inbox = InboxWatcher(
       api: api,
       onActivity: () => unawaited(refresh()),
+      onLinkRequested: () => _notice(
+        'A new device is waiting to be linked. To allow it, enter its code '
+        'under Settings › Devices.',
+      ),
       onSessionEnded: () {
         if (!identical(_api, api)) return;
         _notice('Your session has ended. Please sign in again.');
@@ -260,7 +325,7 @@ class PeepController extends ChangeNotifier {
     unawaited(
       startMessageNotifications(
         signalingUri: server,
-        session: session,
+        session: session!,
       ).onError((error, _) => log('Notifications are unavailable: $error')),
     );
   }
@@ -270,8 +335,7 @@ class PeepController extends ChangeNotifier {
     final current = session;
     if (current == null || server == _api?.signalingUri) return;
     await closeConversation();
-    _identityPublished = false;
-    _useServer(server, current);
+    await _useServer(server, current, setUpBefore: true);
     await _saveSession(server, current);
   }
 
@@ -307,11 +371,11 @@ class PeepController extends ChangeNotifier {
   Future<void> signOut() async {
     final api = _api;
     await closeConversation();
-    _inbox?.dispose();
-    _inbox = null;
+    _stopListening();
+    devices?.dispose();
+    devices = null;
     _api = null;
     _vault = null;
-    _identityPublished = false;
     _sharedGroups.clear();
     _purgeTimer?.cancel();
     session = null;
@@ -346,7 +410,8 @@ class PeepController extends ChangeNotifier {
     try {
       do {
         _refreshAgain = false;
-        await _publishIdentity();
+        await devices!.publish();
+        if (devices?.setup != DeviceSetup.ready) return;
         final (loadedGroups, mailbox, blockedNames) = await (
           api.listGroups(),
           api.listMailbox(),
@@ -363,6 +428,7 @@ class PeepController extends ChangeNotifier {
         _followOpenGroup(loadedGroups);
         _changed();
         unawaited(_shareGroupKeys(loadedGroups));
+        unawaited(devices?.backUpIfDue());
       } while (_refreshAgain);
     } on ParallelWaitError catch (error) {
       log('Could not refresh: ${error.errors}');
@@ -370,31 +436,6 @@ class PeepController extends ChangeNotifier {
       log('Could not refresh: $error');
     } finally {
       _refreshing = false;
-    }
-  }
-
-  Future<void> _publishIdentity() async {
-    if (_identityPublished) return;
-    try {
-      await (_publishing ??= _publishIdentityOnce());
-      _identityPublished = true;
-    } finally {
-      _publishing = null;
-    }
-  }
-
-  Future<void> _publishIdentityOnce() async {
-    final api = _api!;
-    final identity = (await _vault!.identity()).public;
-    final published = await api.fetchIdentity(session!.username);
-    if (published?.fingerprint == identity.fingerprint) return;
-    await api.publishIdentity(identity);
-    log('Post-quantum identity published.');
-    if (published != null) {
-      _notice(
-        'This device now receives your messages. Your contacts will be told '
-        'that your security key changed.',
-      );
     }
   }
 
@@ -458,9 +499,11 @@ class PeepController extends ChangeNotifier {
       final known = entries[item.contactUsername]?.updatedAt;
       entries[item.contactUsername] = ChatListEntry(
         contactUsername: item.contactUsername,
-        lastText: item.unreadCount == 1
-            ? 'New encrypted message'
-            : '${item.unreadCount} new encrypted messages',
+        lastText: switch (item.unreadCount) {
+          0 => 'Continued on another device',
+          1 => 'New encrypted message',
+          final count => '$count new encrypted messages',
+        },
         updatedAt: known != null && known.isAfter(item.updatedAt)
             ? known
             : item.updatedAt,
@@ -497,7 +540,7 @@ class PeepController extends ChangeNotifier {
       );
       groups = [group, ...groups.where((known) => known.id != group.id)];
       try {
-        await _publishIdentity();
+        await devices!.publish();
         await _groupKeys!.create(group);
         unawaited(refresh());
       } catch (error) {
@@ -525,7 +568,7 @@ class PeepController extends ChangeNotifier {
     final messages = await _history.load(key);
     // A typo should not open an empty conversation with nobody.
     if (messages.isEmpty) await _api!.fetchIdentity(contact);
-    await _publishIdentity().onError((_, _) {});
+    await devices!.publish().onError((_, _) {});
     final opened = OpenConversation(
       key: key,
       title: contact,
@@ -539,12 +582,12 @@ class PeepController extends ChangeNotifier {
       history: messages,
       registerAttachment: registerAttachment,
       callbacks: _callbacksFor(opened),
-      onKey: (key, {required confirmed}) => unawaited(
-        cacheNotificationKey(contact, key, confirmed: confirmed).onError(
+      onKey: (key, {reply}) => unawaited(
+        cacheNotificationKey(contact, key, reply: reply).onError(
           (error, _) => log('Notification previews are unavailable: $error'),
         ),
       ),
-    )..setVisible(_foreground);
+    );
     _show(opened, direct: messenger);
     _mailbox = _mailbox.where((item) => item.room != key).toList();
     await _peer.connect(messenger);
@@ -553,7 +596,7 @@ class PeepController extends ChangeNotifier {
   Future<void> openGroup(GroupSummary group) => _open(() async {
     final key = 'group:${group.id}';
     final messages = await _history.load(key);
-    await _publishIdentity();
+    await devices!.publish();
     final groupKeys = _groupKeys!;
     final ring = await groupKeys.load(group);
     unawaited(_shareGroupKeys([group]));
@@ -606,6 +649,7 @@ class PeepController extends ChangeNotifier {
     conversation = opened;
     _directMessenger = direct;
     _groupMessenger = group;
+    _messenger?.setVisible(_foreground);
     _applyPrivacy();
     _releaseScheduled();
     _removeExpired();
@@ -1080,8 +1124,13 @@ class PeepController extends ChangeNotifier {
     return first == session?.username ? second : first;
   }
 
-  GroupSummary? _groupOf(String conversation) =>
-      groups.where((group) => 'group:${group.id}' == conversation).firstOrNull;
+  GroupSummary? _groupOf(String conversation) => groups
+      .where((group) => _sameKey('group:${group.id}', conversation))
+      .firstOrNull;
+
+  /// Stored conversations have lower-case keys, unlike the ids of groups.
+  static bool _sameKey(String? a, String b) =>
+      a?.toLowerCase() == b.toLowerCase();
 
   void reveal(String message) {
     revealed = RevealRequest(message);
@@ -1089,7 +1138,7 @@ class PeepController extends ChangeNotifier {
   }
 
   Future<void> openFound(FoundMessage found) async {
-    if (conversation?.key != found.conversation) {
+    if (!_sameKey(conversation?.key, found.conversation)) {
       final group = _groupOf(found.conversation);
       group != null
           ? await openGroup(group)
@@ -1115,7 +1164,7 @@ class PeepController extends ChangeNotifier {
   void setForeground(bool foreground) {
     if (foreground == _foreground) return;
     _foreground = foreground;
-    _directMessenger?.setVisible(foreground);
+    _messenger?.setVisible(foreground);
     if (!foreground) {
       _backgroundSince = DateTime.now();
       return;
@@ -1242,6 +1291,7 @@ class PeepController extends ChangeNotifier {
     final open = conversation;
     if (open != null && group == open.isGroup) {
       final state = callState;
+      if (!group) _directMessenger?.setInCall(state != CallState.idle);
       if (!group && state == CallState.outgoing) {
         _outgoingCallTimer ??= Timer(_outgoingCallLimit, () {
           if (_peer.callState == CallState.outgoing) {
@@ -1329,6 +1379,7 @@ class PeepController extends ChangeNotifier {
     _outgoingCallTimer?.cancel();
     _purgeTimer?.cancel();
     _expiryTimer?.cancel();
+    devices?.dispose();
     _inbox?.dispose();
     unawaited(_peer.disconnect());
     unawaited(_group.disconnect());

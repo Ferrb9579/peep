@@ -16,6 +16,7 @@ import 'package:video_player/video_player.dart';
 
 import 'crypto/identity.dart' show secureRandomBytes;
 import 'crypto/key_exchange.dart' show DerivedKey;
+import 'crypto/secure_session.dart' show ReplyKeys;
 import 'media/ice_servers.dart';
 import 'messaging/messenger.dart';
 import 'models/peer_models.dart';
@@ -195,6 +196,9 @@ Future<void> showIncomingMessageNotification({
   });
 }
 
+/// Which browser this is; null in an app.
+String? get browserName => null;
+
 /// Keeps the Android service quiet about these contacts.
 Future<void> muteNotifications(Set<String> contacts) async {
   if (!Platform.isAndroid) return;
@@ -204,18 +208,21 @@ Future<void> muteNotifications(Set<String> contacts) async {
 }
 
 /// Lets the Android service preview this contact's messages while Peep is
-/// closed. Only a [confirmed] key may also encrypt inline replies.
+/// closed. The key that comes with [reply] also encrypts inline replies.
 Future<void> cacheNotificationKey(
   String contact,
   DerivedKey key, {
-  required bool confirmed,
+  ReplyKeys? reply,
 }) async {
   if (!Platform.isAndroid) return;
   await _messageNotificationChannel.invokeMethod<void>('cacheConversationKey', {
     'contact': contact,
     'kid': key.id,
     'key': base64Encode(key.bytes),
-    'confirmed': confirmed,
+    if (reply != null) ...{
+      'handshake': jsonEncode(reply.handshake),
+      'own': base64Encode(reply.own),
+    },
   });
 }
 
@@ -1551,10 +1558,10 @@ class PeerClient implements PeerTransport {
   }
 
   @override
-  Future<void> onContactLeft() async {
+  Future<void> onContactLeft({bool replaced = false}) async {
     // Their server connection dropped. An open channel means they are still
     // reachable; if they really left, it closes on its own.
-    if (!channelOpen) await _resetPeerConnection();
+    if (replaced || !channelOpen) await _resetPeerConnection();
   }
 
   @override

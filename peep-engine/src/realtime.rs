@@ -1,7 +1,7 @@
 //! Live WebSocket rooms: call signaling, group relay and mailbox delivery.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::{
         Arc,
@@ -24,19 +24,52 @@ use tokio::{
 use crate::{
     AppState,
     auth::normalize_username,
-    db::{invalid, not_found, unix_seconds},
+    db::{forbidden, invalid, not_found, unix_seconds},
+    devices::{NO_DEVICE, Recipient},
     http::{Request, Response},
     mailbox::direct_room,
     schedule::Target,
     websocket::{Incoming, MessageReader, Outgoing, accept_key, write_message},
 };
 
+/// Orders devices by when they were opened or last used.
+static NEXT_RANK: AtomicU64 = AtomicU64::new(1);
+
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 type PeerSender = mpsc::UnboundedSender<Outgoing>;
-type RoomMap = HashMap<String, HashMap<String, PeerSender>>;
+type RoomMap = HashMap<String, HashMap<String, Peer>>;
+
+/// One device in one room.
+#[derive(Clone)]
+struct Peer {
+    username: String,
+    device: String,
+    tx: PeerSender,
+    /// Higher for devices that were opened or used more recently.
+    rank: u64,
+    /// Set during a call, which must not move to another device.
+    held: bool,
+}
+
+/// Who wrote something, and on which of their devices.
+#[derive(Clone, Copy)]
+pub struct Sender<'a> {
+    username: &'a str,
+    device: &'a str,
+}
+
+impl<'a> Sender<'a> {
+    /// Not from one of the devices, so all of them need a copy.
+    pub fn outside(username: &'a str) -> Self {
+        Self {
+            username,
+            device: NO_DEVICE,
+        }
+    }
+}
 
 /// Everyone currently connected, keyed by room and then by peer.
 #[derive(Clone, Default)]
@@ -59,7 +92,8 @@ enum Channel {
 
 struct Connection {
     username: String,
-    /// Unique within the room. Accounts may hold several `Notify` sockets.
+    device: String,
+    /// Unique within the room. Devices may hold several `Notify` sockets.
     peer: String,
     room: String,
     channel: Channel,
@@ -90,46 +124,114 @@ impl Hub {
             .await;
     }
 
-    async fn disconnect(&self, room: &str, peer: &str) {
+    async fn disconnect(&self, room: &str, username: &str) {
         let mut rooms = self.rooms.lock().await;
-        let current = rooms.get(room).and_then(|peers| peers.get(peer)).cloned();
-        if let Some(tx) = current {
-            remove_current_peer_and_broadcast(&mut rooms, room, peer, &tx);
+        for (key, tx) in connections(&rooms, room, |peer| peer.username == username) {
+            leave(&mut rooms, room, &key, &tx);
         }
     }
 
-    async fn notify(&self, username: &str, event: &Value) {
+    /// Ends the connections of devices that were signed out, and tells
+    /// everyone talking to `username` how many devices there are now.
+    pub async fn devices_removed(&self, state: &AppState, username: &str, removed: &[String]) {
+        let mut rooms = self.rooms.lock().await;
+        let names: Vec<String> = rooms.keys().cloned().collect();
+        for room in names {
+            let gone = connections(&rooms, &room, |peer| {
+                peer.username == username && removed.contains(&peer.device)
+            });
+            for (key, tx) in gone {
+                leave(&mut rooms, &room, &key, &tx);
+                let _ = tx.send(Outgoing::Close);
+            }
+            if is_direct_room_of(&room, username) {
+                let event = json!({"type": "devices", "single": is_single(state, &room)});
+                broadcast(&rooms, &room, "", &event.to_string());
+            }
+        }
+        broadcast(
+            &rooms,
+            &notify_room(username),
+            "",
+            &json!({"type": "devices-changed"}).to_string(),
+        );
+    }
+
+    pub async fn notify(&self, username: &str, event: &Value) {
         let rooms = self.rooms.lock().await;
         broadcast(&rooms, &notify_room(username), "", &event.to_string());
     }
 }
 
-/// Stores an encrypted direct payload, handing it over at once if the
-/// recipient has the conversation open and announcing it otherwise.
+/// Hands a stored frame to the devices that have the conversation open and
+/// announces it to the others.
+fn deliver(
+    rooms: &RoomMap,
+    room: &str,
+    sender: &str,
+    recipients: &[Recipient],
+    frame: &str,
+    announcement: Option<&Value>,
+) {
+    let synced = json!({"type": "mailbox-synced"}).to_string();
+    let announcement = announcement.map(Value::to_string);
+    for (username, device) in recipients {
+        let delivered = rooms
+            .get(room)
+            .and_then(|peers| peers.get(&peer_key(username, device)))
+            .is_some_and(|peer| peer.tx.send(Outgoing::Text(frame.to_string())).is_ok());
+        let Some(announcement) = announcement.as_ref().filter(|_| !delivered) else {
+            continue;
+        };
+        // What the user wrote themselves is no reason for a notification.
+        let event = if username == sender {
+            &synced
+        } else {
+            announcement
+        };
+        for peer in rooms.get(&notify_room(username)).into_iter().flatten() {
+            if peer.1.device == *device {
+                let _ = peer.1.tx.send(Outgoing::Text(event.clone()));
+            }
+        }
+    }
+}
+
+/// Stores an encrypted direct payload for the recipient's devices and for the
+/// sender's other ones.
 pub async fn store_direct(
     state: &AppState,
-    sender: &str,
+    sender: Sender<'_>,
     recipient: &str,
     payload: &Value,
     silent: bool,
 ) -> io::Result<()> {
-    if state.blocks.is_blocked(recipient, sender)? {
-        // The sender is not told, so that blocking has no consequences.
+    let username = sender.username;
+    // The sender is not told that they are blocked, so that blocking has no
+    // consequences.
+    let mut recipients = if state.blocks.is_blocked(recipient, username)? {
+        Vec::new()
+    } else {
+        state.devices.queues(recipient)?
+    };
+    recipients.extend(state.devices.others(username, sender.device)?);
+    if recipients.is_empty() {
         return Ok(());
     }
-    let room = direct_room(sender, recipient);
-    let frame = state.mailbox.store(&room, sender, payload, silent)?;
-    let delivered = {
-        let rooms = state.hub.rooms.lock().await;
-        rooms
-            .get(&room)
-            .and_then(|peers| peers.get(recipient))
-            .is_some_and(|peer| peer.send(Outgoing::Text(frame)).is_ok())
-    };
-    if !delivered && !silent {
-        let event = json!({"type": "mailbox-ready", "room": room, "from": sender});
-        state.hub.notify(recipient, &event).await;
-    }
+    let room = direct_room(username, recipient);
+    let rooms = state.hub.rooms.lock().await;
+    let frame = state
+        .mailbox
+        .store(&room, username, payload, silent, &recipients)?;
+    let event = json!({"type": "mailbox-ready", "room": room, "from": username});
+    deliver(
+        &rooms,
+        &room,
+        username,
+        &recipients,
+        &frame,
+        (!silent).then_some(&event),
+    );
     Ok(())
 }
 
@@ -165,7 +267,7 @@ pub async fn serve(mut stream: TcpStream, request: &Request, state: AppState) ->
         result = write_loop(writer, rx) => result,
     };
     let mut rooms = state.hub.rooms.lock().await;
-    remove_current_peer_and_broadcast(&mut rooms, &connection.room, &connection.peer, &tx);
+    leave(&mut rooms, &connection.room, &connection.peer, &tx);
     result
 }
 
@@ -179,12 +281,17 @@ fn authorize(request: &Request, state: &AppState) -> io::Result<Option<Connectio
     let Some(session) = state.auth.session(&token)? else {
         return Ok(None);
     };
+    if !session.linked {
+        return Err(forbidden("finish setting up this device first"));
+    }
     let username = session.username;
+    let device = session.device;
 
     if request.query("watch").as_deref() == Some("1") {
         let watcher = NEXT_WATCHER.fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Connection {
             peer: format!("{username}#{watcher}"),
+            device,
             room: notify_room(&username),
             channel: Channel::Notify,
             username,
@@ -193,7 +300,8 @@ fn authorize(request: &Request, state: &AppState) -> io::Result<Option<Connectio
     if let Some(id) = request.query("group") {
         state.groups.require_member(&username, &id)?;
         return Ok(Some(Connection {
-            peer: username.clone(),
+            peer: peer_key(&username, &device),
+            device,
             room: group_room(&id),
             channel: Channel::Group { id },
             username,
@@ -217,7 +325,8 @@ fn authorize(request: &Request, state: &AppState) -> io::Result<Option<Connectio
         direct_room(&username, &contact)
     };
     Ok(Some(Connection {
-        peer: username.clone(),
+        peer: peer_key(&username, &device),
+        device,
         room,
         channel: Channel::Direct { contact },
         username,
@@ -228,41 +337,145 @@ async fn join(state: &AppState, connection: &Connection, tx: &PeerSender) -> io:
     // Queue the backlog under the room lock: anything stored afterwards is
     // pushed live behind it, so acknowledgements always arrive in order.
     let mut rooms = state.hub.rooms.lock().await;
+    let (room, username, device) = (&connection.room, &connection.username, &connection.device);
     let backlog = match &connection.channel {
         Channel::Notify => Vec::new(),
-        Channel::Direct { .. } => state
-            .mailbox
-            .pending(&connection.room, &connection.username)?,
-        Channel::Group { id } => state.mailbox.pending_group(id, &connection.username)?,
+        Channel::Direct { .. } => state.mailbox.pending(room, username, device)?,
+        Channel::Group { id } => state.mailbox.pending_group(id, username, device)?,
     };
-    let peers = rooms.entry(connection.room.clone()).or_default();
-    let existing_peers = peers
-        .keys()
-        .filter(|peer| **peer != connection.peer)
-        .count();
+    let direct = matches!(connection.channel, Channel::Direct { .. });
     let _ = tx.send(Outgoing::Text(
         json!({
             "type": "welcome",
-            "room": connection.room,
-            "peer": connection.username,
-            "existingPeers": existing_peers,
+            "room": room,
+            "peer": username,
+            "existingPeers": others_present(&rooms, room, username),
+            "single": direct && is_single(state, room),
         })
         .to_string(),
     ));
     for frame in backlog {
         let _ = tx.send(Outgoing::Text(frame));
     }
-    peers.insert(connection.peer.clone(), tx.clone());
-    if connection.channel != Channel::Notify {
-        let event = json!({"type": "presence", "event": "joined", "peer": connection.username});
-        broadcast(
-            &rooms,
-            &connection.room,
-            &connection.peer,
-            &event.to_string(),
-        );
+    let before = active_peer(&rooms, room, username);
+    rooms.entry(room.clone()).or_default().insert(
+        connection.peer.clone(),
+        Peer {
+            username: username.clone(),
+            device: device.clone(),
+            tx: tx.clone(),
+            rank: NEXT_RANK.fetch_add(1, Ordering::Relaxed),
+            held: false,
+        },
+    );
+    if direct {
+        if active_peer(&rooms, room, username).as_ref() == Some(&connection.peer) {
+            announce_active(&rooms, room, username, before.as_ref(), &connection.peer);
+        } else {
+            let event = json!({"type": "active", "active": false});
+            let _ = tx.send(Outgoing::Text(event.to_string()));
+        }
     }
     Ok(())
+}
+
+/// The device of `username` that takes part in calls and other live exchange.
+/// Only one can: a direct connection has exactly two ends.
+fn active_peer(rooms: &RoomMap, room: &str, username: &str) -> Option<String> {
+    rooms
+        .get(room)?
+        .iter()
+        .filter(|(_, peer)| peer.username == username)
+        .max_by_key(|(_, peer)| (peer.held, peer.rank))
+        .map(|(key, _)| key.clone())
+}
+
+/// `key` was just connected or chosen, so the contact has to connect to it.
+fn announce_active(
+    rooms: &RoomMap,
+    room: &str,
+    username: &str,
+    before: Option<&String>,
+    key: &str,
+) {
+    if let Some(previous) = before.filter(|previous| *previous != key) {
+        let event = json!({"type": "active", "active": false});
+        send_to(rooms, room, previous, &event);
+    }
+    let event = json!({"type": "presence", "event": "joined", "peer": username});
+    broadcast(rooms, room, username, &event.to_string());
+}
+
+fn send_to(rooms: &RoomMap, room: &str, key: &str, event: &Value) {
+    if let Some(peer) = rooms.get(room).and_then(|peers| peers.get(key)) {
+        let _ = peer.tx.send(Outgoing::Text(event.to_string()));
+    }
+}
+
+/// Makes a device the active one, unless another is in a call.
+fn activate(rooms: &mut RoomMap, connection: &Connection) {
+    let (room, username) = (&connection.room, &connection.username);
+    let before = active_peer(rooms, room, username);
+    if before.as_ref() == Some(&connection.peer) {
+        return;
+    }
+    let Some(peers) = rooms.get_mut(room) else {
+        return;
+    };
+    if let Some(peer) = peers.get_mut(&connection.peer) {
+        peer.rank = NEXT_RANK.fetch_add(1, Ordering::Relaxed);
+    }
+    if active_peer(rooms, room, username).as_ref() == Some(&connection.peer) {
+        become_active(rooms, room, username, &connection.peer);
+        announce_active(rooms, room, username, before.as_ref(), &connection.peer);
+    }
+}
+
+fn become_active(rooms: &RoomMap, room: &str, username: &str, key: &str) {
+    let event = json!({
+        "type": "active",
+        "active": true,
+        "existingPeers": others_present(rooms, room, username),
+    });
+    send_to(rooms, room, key, &event);
+}
+
+/// How many people other than `username` have the room open.
+fn others_present(rooms: &RoomMap, room: &str, username: &str) -> usize {
+    rooms
+        .get(room)
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| peer.username != username)
+        .map(|peer| peer.username.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Whether both people in a direct room use one device each. Only then can
+/// messages take the direct connection, which reaches a single device.
+fn is_single(state: &AppState, room: &str) -> bool {
+    room.split(':')
+        .skip(1)
+        .all(|username| state.devices.is_single(username).unwrap_or(false))
+}
+
+fn is_direct_room_of(room: &str, username: &str) -> bool {
+    room.starts_with("dm:") && room.split(':').skip(1).any(|name| name == username)
+}
+
+fn connections(
+    rooms: &RoomMap,
+    room: &str,
+    test: impl Fn(&Peer) -> bool,
+) -> Vec<(String, PeerSender)> {
+    rooms
+        .get(room)
+        .into_iter()
+        .flatten()
+        .filter(|(_, peer)| test(peer))
+        .map(|(key, peer)| (key.clone(), peer.tx.clone()))
+        .collect()
 }
 
 async fn write_loop(
@@ -279,6 +492,9 @@ async fn write_loop(
             _ = pings.tick() => Outgoing::Ping,
         };
         timeout(WRITE_TIMEOUT, write_message(&mut writer, &message)).await??;
+        if matches!(message, Outgoing::Close) {
+            return Ok(());
+        }
     }
 }
 
@@ -315,19 +531,35 @@ async fn handle_message(
 ) -> io::Result<()> {
     let kind = message["type"].as_str().unwrap_or_default().to_string();
     let silent = message["silent"] == true;
-    let username = &connection.username;
+    let read = message["read"] != false;
+    let (username, device) = (&connection.username, &connection.device);
+    let sender = Sender { username, device };
     match (&connection.channel, kind.as_str()) {
         (Channel::Direct { contact }, "store") if message["payload"].is_object() => {
-            store_direct(state, username, contact, &message["payload"], silent).await?;
+            store_direct(state, sender, contact, &message["payload"], silent).await?;
             confirm(tx, &message);
             Ok(())
         }
-        (Channel::Direct { .. }, "stored-ack") => match message["upTo"].as_i64() {
-            Some(up_to) => state.mailbox.acknowledge(&connection.room, username, up_to),
+        (Channel::Direct { contact }, "stored-ack") => match message["upTo"].as_i64() {
+            Some(up_to) => {
+                let mailbox = &state.mailbox;
+                if mailbox.acknowledge(&connection.room, username, device, up_to, read)? {
+                    let event = json!({"type": "mailbox-read", "from": contact});
+                    state.hub.notify(username, &event).await;
+                }
+                Ok(())
+            }
             None => Ok(()),
         },
         (Channel::Group { id }, "stored-ack") => match message["upTo"].as_i64() {
-            Some(up_to) => state.mailbox.acknowledge_group(id, username, up_to),
+            Some(up_to) => {
+                let mailbox = &state.mailbox;
+                if mailbox.acknowledge_group(id, username, device, up_to, read)? {
+                    let event = json!({"type": "mailbox-synced"});
+                    state.hub.notify(username, &event).await;
+                }
+                Ok(())
+            }
             None => Ok(()),
         },
         (Channel::Group { id }, "group-e2ee") if message["payload"].is_object() => {
@@ -340,7 +572,7 @@ async fn handle_message(
                 broadcast(&rooms, &connection.room, username, &frame.to_string());
                 return Ok(());
             }
-            store_group(state, username, id, payload, silent).await?;
+            store_group(state, sender, id, payload, silent).await?;
             confirm(tx, &message);
             Ok(())
         }
@@ -360,6 +592,7 @@ async fn handle_message(
                 &target,
                 &message["payload"],
                 deliver_at,
+                device,
             ) {
                 Ok(()) => confirm(tx, &message),
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
@@ -398,16 +631,35 @@ async fn handle_message(
             let _ = tx.send(Outgoing::Text(json!({"type": "pong"}).to_string()));
             Ok(())
         }
-        (Channel::Direct { .. }, "offer" | "answer" | "candidate" | "live-e2ee")
-        | (Channel::Group { .. }, "conference-refresh") => {
+        (Channel::Direct { contact }, "offer" | "answer" | "candidate" | "live-e2ee") => {
             message["from"] = json!(username);
             let rooms = state.hub.rooms.lock().await;
-            broadcast(
-                &rooms,
-                &connection.room,
-                &connection.peer,
-                &message.to_string(),
-            );
+            let room = &connection.room;
+            if active_peer(&rooms, room, username).as_ref() == Some(&connection.peer)
+                && let Some(target) = active_peer(&rooms, room, contact)
+            {
+                send_to(&rooms, room, &target, &message);
+            }
+            Ok(())
+        }
+        (Channel::Direct { .. }, "activate") => {
+            activate(&mut *state.hub.rooms.lock().await, connection);
+            Ok(())
+        }
+        (Channel::Direct { .. }, "hold") => {
+            let mut rooms = state.hub.rooms.lock().await;
+            if let Some(peer) = rooms
+                .get_mut(&connection.room)
+                .and_then(|peers| peers.get_mut(&connection.peer))
+            {
+                peer.held = message["held"] == true;
+            }
+            Ok(())
+        }
+        (Channel::Group { .. }, "conference-refresh") => {
+            message["from"] = json!(username);
+            let rooms = state.hub.rooms.lock().await;
+            broadcast(&rooms, &connection.room, username, &message.to_string());
             Ok(())
         }
         _ => Ok(()),
@@ -431,36 +683,37 @@ fn reject_schedule(tx: &PeerSender, reference: &str, error: &io::Error) {
     let _ = tx.send(Outgoing::Text(event.to_string()));
 }
 
-/// Stores a copy for every other member until they acknowledge it, handing it
-/// over at once to those who are present.
+/// Stores a copy for every other member and the sender's other devices, until
+/// they acknowledge it.
 async fn store_group(
     state: &AppState,
-    sender: &str,
+    sender: Sender<'_>,
     group_id: &str,
     payload: &Value,
     silent: bool,
 ) -> io::Result<()> {
-    let room = group_room(group_id);
-    let absent = {
-        // Keep the lock while storing so nobody can join between the two steps
-        // and receive the message twice or out of order.
-        let rooms = state.hub.rooms.lock().await;
-        let mut recipients = state.groups.members(group_id)?;
-        recipients.retain(|member| member != sender);
-        let frame = state
-            .mailbox
-            .store_group(group_id, sender, payload, silent, &recipients)?;
-        broadcast(&rooms, &room, sender, &frame);
-        let present = rooms.get(&room);
-        recipients.retain(|member| !present.is_some_and(|peers| peers.contains_key(member)));
-        recipients
-    };
-    if !silent {
-        let event = json!({"type": "group-mailbox-ready", "group": group_id, "from": sender});
-        for member in absent {
-            state.hub.notify(&member, &event).await;
+    let username = sender.username;
+    // Keep the lock while storing so nobody can join between the two steps
+    // and receive the message twice or out of order.
+    let rooms = state.hub.rooms.lock().await;
+    let mut recipients = state.devices.others(username, sender.device)?;
+    for member in state.groups.members(group_id)? {
+        if member != username {
+            recipients.extend(state.devices.queues(&member)?);
         }
     }
+    let frame = state
+        .mailbox
+        .store_group(group_id, username, payload, silent, &recipients)?;
+    let event = json!({"type": "group-mailbox-ready", "group": group_id, "from": username});
+    deliver(
+        &rooms,
+        &group_room(group_id),
+        username,
+        &recipients,
+        &frame,
+        (!silent).then_some(&event),
+    );
     Ok(())
 }
 
@@ -468,7 +721,11 @@ async fn store_group(
 /// a message twice, which recipients recognize by its identifier.
 pub async fn deliver_scheduled(state: &AppState) -> io::Result<()> {
     for message in state.schedule.due(unix_seconds())? {
-        let (sender, payload) = (&message.sender, &message.payload);
+        let payload = &message.payload;
+        let sender = Sender {
+            username: &message.sender,
+            device: &message.device,
+        };
         let pieces = message.parts.iter().map(|part| (part, true));
         for (payload, silent) in pieces.chain([(payload, false)]) {
             match &message.target {
@@ -476,13 +733,13 @@ pub async fn deliver_scheduled(state: &AppState) -> io::Result<()> {
                     store_direct(state, sender, contact, payload, silent).await?;
                 }
                 // Unless they left the group in the meantime.
-                Target::Group(id) if state.groups.require_member(sender, id).is_ok() => {
+                Target::Group(id) if state.groups.require_member(sender.username, id).is_ok() => {
                     store_group(state, sender, id, payload, silent).await?;
                 }
                 Target::Group(_) => {}
             }
         }
-        state.schedule.remove(sender, &message.reference)?;
+        state.schedule.remove(sender.username, &message.reference)?;
     }
     Ok(())
 }
@@ -495,10 +752,16 @@ fn notify_room(username: &str) -> String {
     format!("notify:{username}")
 }
 
+/// Usernames cannot contain '/'.
+fn peer_key(username: &str, device: &str) -> String {
+    format!("{username}/{device}")
+}
+
+/// Sends to everyone in a room except the devices of `sender`.
 fn broadcast(rooms: &RoomMap, room: &str, sender: &str, message: &str) {
-    for (peer, tx) in rooms.get(room).into_iter().flatten() {
-        if peer != sender {
-            let _ = tx.send(Outgoing::Text(message.to_string()));
+    for peer in rooms.get(room).into_iter().flat_map(|peers| peers.values()) {
+        if peer.username != sender {
+            let _ = peer.tx.send(Outgoing::Text(message.to_string()));
         }
     }
 }
@@ -507,27 +770,37 @@ fn broadcast(rooms: &RoomMap, room: &str, sender: &str, message: &str) {
 /// connection for that peer. Keep the removal and leave notification under
 /// the same room lock so a reconnect cannot join between them and receive a
 /// stale `left` event from its previous socket.
-fn remove_current_peer_and_broadcast(
-    rooms: &mut RoomMap,
-    room: &str,
-    peer: &str,
-    tx: &PeerSender,
-) -> bool {
-    let Some(peers) = rooms.get_mut(room) else {
+fn leave(rooms: &mut RoomMap, room: &str, key: &str, tx: &PeerSender) -> bool {
+    let Some(username) = rooms
+        .get(room)
+        .and_then(|peers| peers.get(key))
+        .filter(|current| current.tx.same_channel(tx))
+        .map(|peer| peer.username.clone())
+    else {
         return false;
     };
-    if !peers
-        .get(peer)
-        .is_some_and(|current| current.same_channel(tx))
-    {
-        return false;
+    let was_active = active_peer(rooms, room, &username).as_deref() == Some(key);
+    if let Some(peers) = rooms.get_mut(room) {
+        peers.remove(key);
+        if peers.is_empty() {
+            rooms.remove(room);
+            return true;
+        }
     }
-    peers.remove(peer);
-    if peers.is_empty() {
-        rooms.remove(room);
-    } else {
-        let message = json!({"type": "presence", "event": "left", "peer": peer}).to_string();
-        broadcast(rooms, room, peer, &message);
+    if !was_active || room.starts_with("notify:") {
+        return true;
+    }
+    match active_peer(rooms, room, &username) {
+        // Another device takes over.
+        Some(next) if room.starts_with("dm:") => {
+            become_active(rooms, room, &username, &next);
+            announce_active(rooms, room, &username, None, &next);
+        }
+        Some(_) => {}
+        None => {
+            let event = json!({"type": "presence", "event": "left", "peer": username});
+            broadcast(rooms, room, &username, &event.to_string());
+        }
     }
     true
 }
@@ -538,40 +811,38 @@ mod tests {
 
     #[test]
     fn stale_socket_close_does_not_remove_or_announce_replacement_peer() {
+        let peer = |username: &str, tx: &PeerSender| Peer {
+            username: username.into(),
+            device: "1".into(),
+            tx: tx.clone(),
+            rank: 0,
+            held: false,
+        };
         let (old_sender, _old_receiver) = mpsc::unbounded_channel();
         let (replacement_sender, _replacement_receiver) = mpsc::unbounded_channel();
         let (alice_sender, mut alice_receiver) = mpsc::unbounded_channel();
+        let room = "dm:alice:bob";
         let mut rooms: RoomMap = HashMap::from([(
-            "dm:alice:bob".to_string(),
+            room.to_string(),
             HashMap::from([
-                ("alice".to_string(), alice_sender),
-                ("bob".to_string(), replacement_sender.clone()),
+                ("alice/1".to_string(), peer("alice", &alice_sender)),
+                ("bob/1".to_string(), peer("bob", &replacement_sender)),
             ]),
         )]);
 
-        assert!(!remove_current_peer_and_broadcast(
-            &mut rooms,
-            "dm:alice:bob",
-            "bob",
-            &old_sender,
-        ));
-        assert!(rooms["dm:alice:bob"]["bob"].same_channel(&replacement_sender));
+        assert!(!leave(&mut rooms, room, "bob/1", &old_sender));
+        assert!(rooms[room]["bob/1"].tx.same_channel(&replacement_sender));
         assert!(alice_receiver.try_recv().is_err());
 
-        assert!(remove_current_peer_and_broadcast(
-            &mut rooms,
-            "dm:alice:bob",
-            "bob",
-            &replacement_sender,
-        ));
-        let Ok(Outgoing::Text(leave)) = alice_receiver.try_recv() else {
+        assert!(leave(&mut rooms, room, "bob/1", &replacement_sender));
+        let Ok(Outgoing::Text(left)) = alice_receiver.try_recv() else {
             panic!("current close notifies peers");
         };
-        let leave: Value = serde_json::from_str(&leave).expect("leave notification is JSON");
-        assert_eq!(leave["type"], "presence");
-        assert_eq!(leave["event"], "left");
-        assert_eq!(leave["peer"], "bob");
-        assert!(!rooms["dm:alice:bob"].contains_key("bob"));
+        let left: Value = serde_json::from_str(&left).expect("leave notification is JSON");
+        assert_eq!(left["type"], "presence");
+        assert_eq!(left["event"], "left");
+        assert_eq!(left["peer"], "bob");
+        assert!(!rooms[room].contains_key("bob/1"));
     }
 
     struct Client {
@@ -640,11 +911,32 @@ mod tests {
     }
 
     fn register(state: &AppState, username: &str) -> String {
-        state
+        let email = format!("{username}@example.com");
+        let session = state
             .auth
-            .register(&format!("{username}@example.com"), username, "password123")
-            .unwrap()
-            .token
+            .register(&email, username, "password123", "")
+            .unwrap();
+        publish(state, username, &session.device);
+        session.token
+    }
+
+    fn publish(state: &AppState, username: &str, device: &str) {
+        state
+            .devices
+            .publish_identity(username, device, "key", false)
+            .unwrap();
+    }
+
+    /// Signs in on another device that has the account's key.
+    fn second_device(state: &AppState, username: &str) -> String {
+        let login = state.auth.login(username, "password123", "").unwrap();
+        let session = login.unwrap();
+        publish(state, username, &session.device);
+        session.token
+    }
+
+    fn device(state: &AppState, token: &str) -> String {
+        state.auth.session(token).unwrap().unwrap().device
     }
 
     #[tokio::test]
@@ -659,8 +951,8 @@ mod tests {
     async fn direct_messages_wait_for_acknowledgement_and_cannot_be_forged() {
         let (address, state) = server().await;
         let alice = register(&state, "alice");
-        let bob = register(&state, "bob");
-        let (_, mut watcher) = Client::open(address, &format!("token={bob}&watch=1")).await;
+        let token = register(&state, "bob");
+        let (_, mut watcher) = Client::open(address, &format!("token={token}&watch=1")).await;
         watcher.receive("welcome").await;
         let (_, mut sender) = Client::open(address, &format!("token={alice}&contact=bob")).await;
         sender
@@ -670,10 +962,10 @@ mod tests {
 
         // Dropped before acknowledging: the message is delivered again.
         for _ in 0..2 {
-            let (_, mut bob) = Client::open(address, &format!("token={bob}&contact=alice")).await;
+            let (_, mut bob) = Client::open(address, &format!("token={token}&contact=alice")).await;
             assert_eq!(bob.receive("stored").await["payload"]["n"], 1);
         }
-        let (_, mut bob) = Client::open(address, &format!("token={bob}&contact=alice")).await;
+        let (_, mut bob) = Client::open(address, &format!("token={token}&contact=alice")).await;
         let first = bob.receive("stored").await;
         // A stored message reaches an open conversation without reconnecting,
         // and forged server messages are dropped on the way.
@@ -687,8 +979,15 @@ mod tests {
         assert_eq!(second["payload"]["n"], 2);
         bob.send(json!({"type": "stored-ack", "upTo": first["id"]}))
             .await;
+        let device = device(&state, &token);
         for _ in 0..100 {
-            if state.mailbox.pending("dm:alice:bob", "bob").unwrap().len() == 1 {
+            if state
+                .mailbox
+                .pending("dm:alice:bob", "bob", &device)
+                .unwrap()
+                .len()
+                == 1
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -732,11 +1031,19 @@ mod tests {
         let (_, mut carol) = Client::open(address, &query(2)).await;
         assert_eq!(carol.receive("group-stored").await["payload"]["n"], 1);
         assert_eq!(
-            state.groups.list_for_user("carol").unwrap()[0].unread_count,
+            state
+                .groups
+                .list_for_user("carol", &device(&state, &tokens[2]))
+                .unwrap()[0]
+                .unread_count,
             1
         );
         assert_eq!(
-            state.groups.list_for_user("bob").unwrap()[0].unread_count,
+            state
+                .groups
+                .list_for_user("bob", &device(&state, &tokens[1]))
+                .unwrap()[0]
+                .unread_count,
             0
         );
     }
@@ -763,7 +1070,13 @@ mod tests {
                 .await;
             client.receive("store-ack").await;
         }
-        assert!(state.mailbox.list_for_peer("alice").unwrap().is_empty());
+        assert!(
+            state
+                .mailbox
+                .list_for_peer("alice", &device(&state, &alice))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -792,11 +1105,14 @@ mod tests {
         assert!(
             state
                 .mailbox
-                .pending_group(&group, "bob")
+                .pending_group(&group, "bob", &device(&state, &tokens[1]))
                 .unwrap()
                 .is_empty()
         );
-        let pending = state.mailbox.pending_group(&group, "carol").unwrap();
+        let pending = state
+            .mailbox
+            .pending_group(&group, "carol", &device(&state, &tokens[2]))
+            .unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].contains("alice"));
     }
@@ -837,13 +1153,112 @@ mod tests {
 
         let (_, mut watcher) = Client::open(address, &format!("token={bob}&watch=1")).await;
         watcher.receive("welcome").await;
-        assert!(state.mailbox.list_for_peer("bob").unwrap().is_empty());
+        assert!(
+            state
+                .mailbox
+                .list_for_peer("bob", &device(&state, &bob))
+                .unwrap()
+                .is_empty()
+        );
         deliver_scheduled(&state).await.unwrap();
         deliver_scheduled(&state).await.unwrap();
         assert_eq!(watcher.receive("mailbox-ready").await["from"], "alice");
-        let pending = state.mailbox.pending("dm:alice:bob", "bob").unwrap();
+        let pending = state
+            .mailbox
+            .pending("dm:alice:bob", "bob", &device(&state, &bob))
+            .unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].contains("due"));
         assert_eq!(state.schedule.due(now + 600).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_device_gets_messages_and_one_takes_calls() {
+        let (address, state) = server().await;
+        let alice = register(&state, "alice");
+        let phone = register(&state, "bob");
+        let to_bob = format!("token={alice}&contact=bob");
+        let (_, mut sender) = Client::open(address, &to_bob).await;
+        assert_eq!(sender.receive("welcome").await["single"], true);
+        let laptop = second_device(&state, "bob");
+        state.hub.devices_removed(&state, "bob", &[]).await;
+        assert_eq!(sender.receive("devices").await["single"], false);
+
+        let to_alice = |token: &str| format!("token={token}&contact=alice");
+        let (_, mut first) = Client::open(address, &to_alice(&phone)).await;
+        first.receive("welcome").await;
+        assert_eq!(sender.receive("presence").await["event"], "joined");
+        let (_, mut second) = Client::open(address, &to_alice(&laptop)).await;
+        assert_eq!(second.receive("welcome").await["existingPeers"], 1);
+        assert_eq!(first.receive("active").await["active"], false);
+        assert_eq!(sender.receive("presence").await["event"], "joined");
+
+        // Both get the message, and what the laptop writes reaches the phone.
+        let store = |n: i64| json!({"type": "store", "payload": {"n": n}});
+        sender.send(store(1)).await;
+        let received = first.receive("stored").await;
+        assert_eq!(second.receive("stored").await["id"], received["id"]);
+        second.send(store(2)).await;
+        let own = first.receive("stored").await;
+        assert_eq!(
+            (&own["from"], &own["payload"]["n"]),
+            (&json!("bob"), &json!(2))
+        );
+        assert_eq!(sender.receive("stored").await["payload"]["n"], 2);
+
+        // Live signals only pass between the devices in use.
+        let live = |n: i64| json!({"type": "live-e2ee", "payload": {"n": n}});
+        first.send(live(3)).await;
+        second.send(live(4)).await;
+        assert_eq!(sender.receive("live-e2ee").await["payload"]["n"], 4);
+        first.send(json!({"type": "activate"})).await;
+        assert_eq!(first.receive("active").await["existingPeers"], 1);
+        assert_eq!(second.receive("active").await["active"], false);
+        sender.send(live(5)).await;
+        assert_eq!(first.receive("live-e2ee").await["payload"]["n"], 5);
+
+        // A call stays where it is.
+        first.send(json!({"type": "hold", "held": true})).await;
+        first.send(json!({"type": "ping"})).await;
+        first.receive("pong").await;
+        second.send(json!({"type": "activate"})).await;
+        second.send(json!({"type": "ping"})).await;
+        second.receive("pong").await;
+        sender.send(live(6)).await;
+        assert_eq!(first.receive("live-e2ee").await["payload"]["n"], 6);
+
+        // Signing the phone out hands over to the laptop.
+        let removed = device(&state, &phone);
+        state.devices.remove("bob", &removed).unwrap();
+        state.hub.devices_removed(&state, "bob", &[removed]).await;
+        assert_eq!(second.receive("active").await["active"], true);
+        assert_eq!(sender.receive("devices").await["single"], true);
+        assert_eq!(Client::open(address, &to_alice(&phone)).await.0, "401");
+    }
+
+    #[tokio::test]
+    async fn reading_on_one_device_clears_the_others() {
+        let (address, state) = server().await;
+        let alice = register(&state, "alice");
+        let phone = register(&state, "bob");
+        let laptop = second_device(&state, "bob");
+        let (_, mut watcher) = Client::open(address, &format!("token={laptop}&watch=1")).await;
+        watcher.receive("welcome").await;
+        let (_, mut sender) = Client::open(address, &format!("token={alice}&contact=bob")).await;
+        sender.send(json!({"type": "store", "payload": {}})).await;
+        watcher.receive("mailbox-ready").await;
+        let laptop = device(&state, &laptop);
+        let unread = || state.mailbox.list_for_peer("bob", &laptop).unwrap()[0].unread_count;
+        let (_, mut reader) = Client::open(address, &format!("token={phone}&contact=alice")).await;
+        let id = reader.receive("stored").await["id"].clone();
+        reader
+            .send(json!({"type": "stored-ack", "upTo": id, "read": false}))
+            .await;
+        reader.send(json!({"type": "ping"})).await;
+        reader.receive("pong").await;
+        assert_eq!(unread(), 1);
+        reader.send(json!({"type": "stored-ack", "upTo": id})).await;
+        assert_eq!(watcher.receive("mailbox-read").await["from"], "alice");
+        assert_eq!(unread(), 0);
     }
 }

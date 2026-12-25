@@ -9,7 +9,8 @@ use tokio::net::TcpStream;
 use crate::{
     AppState,
     auth::{AuthSession, normalize_username},
-    db::{invalid, not_found},
+    backups::Archive,
+    db::{forbidden, invalid, not_found},
     http::{Request, Response},
     keys::GroupKeyEnvelopeInput,
     realtime,
@@ -19,17 +20,37 @@ use crate::{
 const MINUTE: Duration = Duration::from_secs(60);
 const MAX_STORED_PAYLOAD: usize = 64 * 1024;
 
+/// Until a device has the account's keys it can only get them, or give up.
+const AVAILABLE_BEFORE_LINKING: &[&str] = &[
+    "/api/session",
+    "/api/logout",
+    "/api/identity-key/get",
+    "/api/identity-key/update",
+    "/api/devices/list",
+    "/api/link/start",
+    "/api/link/status",
+    "/api/link/fetch",
+    "/api/link/finish",
+    "/api/backup/status",
+    "/api/backup/fetch",
+];
+
 #[derive(Deserialize)]
 struct Register {
     email: String,
     username: String,
     password: String,
+    /// What to call this device in the list of devices.
+    #[serde(default)]
+    device: String,
 }
 
 #[derive(Deserialize)]
 struct Login {
     username: String,
     password: String,
+    #[serde(default)]
+    device: String,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +70,58 @@ struct CreateGroup {
 #[serde(rename_all = "camelCase")]
 struct PublicKey {
     public_key: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+#[derive(Deserialize)]
+struct DeviceId {
+    device: String,
+}
+
+#[derive(Deserialize)]
+struct LinkRequest {
+    request: String,
+}
+
+#[derive(Deserialize)]
+struct LinkAnswer {
+    device: String,
+    answer: String,
+}
+
+#[derive(Deserialize)]
+struct LinkPart {
+    device: String,
+    part: i64,
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct Part {
+    part: i64,
+}
+
+#[derive(Deserialize)]
+struct BackupPart {
+    upload: String,
+    part: i64,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupCommit {
+    upload: String,
+    parts: i64,
+    key_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupFetch {
+    created_at: i64,
+    part: i64,
 }
 
 #[derive(Deserialize)]
@@ -170,9 +243,12 @@ fn register(body: &Value, client: IpAddr, state: &AppState) -> Response {
     }
     parse::<Register>(body)
         .and_then(|input| {
-            state
-                .auth
-                .register(&input.email, &input.username, &input.password)
+            state.auth.register(
+                &input.email,
+                &input.username,
+                &input.password,
+                &input.device,
+            )
         })
         .map_or_else(Response::from, |session| Response::ok(json!(session)))
 }
@@ -193,7 +269,10 @@ fn login(body: &Value, client: IpAddr, state: &AppState) -> Response {
     {
         return too_many_requests();
     }
-    match state.auth.login(&input.username, &input.password) {
+    match state
+        .auth
+        .login(&input.username, &input.password, &input.device)
+    {
         Ok(Some(session)) => {
             state.limits.clear(&account);
             Response::ok(json!(session))
@@ -210,10 +289,16 @@ async fn authenticated(
     state: AppState,
 ) -> io::Result<Response> {
     let username = session.username.as_str();
+    let device = session.device.as_str();
+    if !session.linked && !AVAILABLE_BEFORE_LINKING.contains(&path) {
+        return Err(forbidden("finish setting up this device first"));
+    }
     let result = match path {
-        "/api/session" => json!({"username": username, "email": session.email}),
+        "/api/session" => {
+            json!({"username": username, "email": session.email, "device": device})
+        }
         "/api/logout" => {
-            state.auth.logout(&session.token)?;
+            sign_out(&state, username, device).await?;
             json!({"ok": true})
         }
         "/api/password/change" => {
@@ -224,30 +309,110 @@ async fn authenticated(
             {
                 return Ok(too_many_requests());
             }
-            tokio::task::spawn_blocking(move || {
-                state
-                    .auth
-                    .change_password(&session, &input.current_password, &input.new_password)
+            let (auth, changing) = (state.auth.clone(), session.clone());
+            let removed = tokio::task::spawn_blocking(move || {
+                auth.change_password(&changing, &input.current_password, &input.new_password)
             })
             .await
             .map_err(io::Error::other)??;
+            state.hub.devices_removed(&state, username, &removed).await;
             json!({"ok": true})
         }
         "/api/identity-key/update" => {
             let input = parse::<PublicKey>(&body)?;
+            let removed = state.devices.publish_identity(
+                username,
+                device,
+                &input.public_key,
+                input.replace,
+            )?;
+            state.hub.devices_removed(&state, username, &removed).await;
+            json!({"ok": true})
+        }
+        "/api/devices/list" => {
+            json!({"devices": state.devices.list(username)?, "current": device})
+        }
+        "/api/devices/remove" => {
+            let removed = parse::<DeviceId>(&body)?.device;
+            sign_out(&state, username, &removed).await?;
+            json!({"ok": true})
+        }
+        "/api/link/start" => {
+            let input = parse::<LinkRequest>(&body)?;
             state
-                .keys
-                .update_identity_key(username, &input.public_key)?;
+                .devices
+                .request_link(username, device, &input.request)?;
+            let event = json!({"type": "link-requested"});
+            state.hub.notify(username, &event).await;
+            json!({"ok": true})
+        }
+        "/api/link/status" => json!({"answer": state.devices.link_answer(username, device)?}),
+        "/api/link/fetch" => {
+            let part = parse::<Part>(&body)?.part;
+            json!({"data": state.backups.get(username, &Archive::Link(device), part)?})
+        }
+        "/api/link/finish" => {
+            state.devices.finish_link(device)?;
+            state.backups.discard(username, &Archive::Link(device))?;
+            json!({"ok": true})
+        }
+        "/api/link/pending" => json!({"requests": state.devices.link_requests(username)?}),
+        "/api/link/accept" => {
+            let linked = parse::<DeviceId>(&body)?.device;
+            state.devices.accept_link(username, &linked)?;
+            state.hub.devices_removed(&state, username, &[]).await;
+            json!({"ok": true})
+        }
+        "/api/link/part" => {
+            let input = parse::<LinkPart>(&body)?;
+            let archive = Archive::Link(&input.device);
+            state
+                .backups
+                .put(username, &archive, input.part, &input.data)?;
+            json!({"ok": true})
+        }
+        "/api/link/answer" => {
+            let input = parse::<LinkAnswer>(&body)?;
+            state
+                .devices
+                .answer_link(username, &input.device, &input.answer)?;
+            json!({"ok": true})
+        }
+        "/api/backup/status" => json!({"backup": state.backups.status(username)?}),
+        "/api/backup/part" => {
+            let input = parse::<BackupPart>(&body)?;
+            let archive = Archive::Backup(&input.upload);
+            state
+                .backups
+                .put(username, &archive, input.part, &input.data)?;
+            json!({"ok": true})
+        }
+        "/api/backup/commit" => {
+            let input = parse::<BackupCommit>(&body)?;
+            state
+                .backups
+                .commit(username, &input.upload, input.parts, &input.key_id)?;
+            json!({"ok": true})
+        }
+        "/api/backup/fetch" => {
+            let input = parse::<BackupFetch>(&body)?;
+            json!({"data": state.backups.fetch(username, input.created_at, input.part)?})
+        }
+        "/api/backup/delete" => {
+            state.backups.delete(username)?;
             json!({"ok": true})
         }
         "/api/identity-key/get" => {
             let input = parse::<Username>(&body)?;
             json!(state.keys.identity_key(&input.username)?)
         }
-        "/api/mailbox/list" => json!({"chats": state.mailbox.list_for_peer(username)?}),
+        "/api/mailbox/list" => json!({"chats": state.mailbox.list_for_peer(username, device)?}),
         "/api/mailbox/peek" => {
             let contact = normalize_username(&parse::<Contact>(&body)?.contact)?;
-            match state.mailbox.latest_for_peer_contact(username, &contact)? {
+            match state
+                .mailbox
+                .latest_for_peer_contact(username, device, &contact)?
+            {
                 Some(payload) => json!({"payload": payload}),
                 None => json!({}),
             }
@@ -264,7 +429,10 @@ async fn authenticated(
             if !state.auth.user_exists(&contact)? {
                 return Err(not_found("contact username does not exist"));
             }
-            realtime::store_direct(&state, username, &contact, &input.payload, false).await?;
+            // Notifications reply on behalf of the app, which then also needs a
+            // copy, so this counts as coming from none of the devices.
+            let sender = realtime::Sender::outside(username);
+            realtime::store_direct(&state, sender, &contact, &input.payload, false).await?;
             json!({"ok": true})
         }
         "/api/groups/create" => {
@@ -311,7 +479,7 @@ async fn authenticated(
             }
             json!({"ok": true})
         }
-        "/api/groups/list" => json!({"groups": state.groups.list_for_user(username)?}),
+        "/api/groups/list" => json!({"groups": state.groups.list_for_user(username, device)?}),
         "/api/groups/member-keys" => {
             let group = parse::<Group>(&body)?.group_id;
             json!({"members": state.keys.group_member_public_keys(username, &group)?})
@@ -366,6 +534,14 @@ async fn authenticated(
     Ok(Response::ok(result))
 }
 
+async fn sign_out(state: &AppState, username: &str, device: &str) -> io::Result<()> {
+    if state.devices.remove(username, device)? {
+        let removed = [device.to_string()];
+        state.hub.devices_removed(state, username, &removed).await;
+    }
+    Ok(())
+}
+
 fn parse<T: DeserializeOwned>(body: &Value) -> io::Result<T> {
     T::deserialize(body).map_err(|error| invalid(format!("request is invalid: {error}")))
 }
@@ -404,6 +580,11 @@ mod tests {
         let me = call(&state, "/api/session", json!({"token": token})).await;
         assert_eq!(me.body()["username"], "alice");
         assert!(me.body().get("token").is_none());
+        let early = call(&state, "/api/groups/list", json!({"token": token})).await;
+        assert_eq!(early.status(), 403, "no keys on this device yet");
+        let key = json!({"token": token, "publicKey": "key"});
+        let published = call(&state, "/api/identity-key/update", key).await;
+        assert_eq!(published.status(), 200);
         let group = json!({"token": token, "groupId": "missing"});
         assert_eq!(
             call(&state, "/api/groups/member-keys", group)

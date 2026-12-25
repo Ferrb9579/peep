@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'account/account_devices.dart';
 import 'app/app_lock.dart';
 import 'app/app_preferences.dart';
 import 'app/peep_controller.dart';
@@ -15,6 +16,7 @@ import 'ui/attachment_view.dart';
 import 'ui/call_screen.dart';
 import 'ui/chat_sheets.dart';
 import 'ui/conversation_screen.dart';
+import 'ui/device_screens.dart';
 import 'ui/interaction_feedback.dart';
 import 'ui/lock_screen.dart';
 import 'ui/media_settings_sheet.dart';
@@ -246,6 +248,11 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
       }
       _lastDraft = _message.text;
     }
+    if (_pendingContact case final contact?
+        when _controller.devices?.setup == DeviceSetup.ready) {
+      _pendingContact = null;
+      unawaited(_controller.openDirect(contact));
+    }
     setState(() {});
   }
 
@@ -262,7 +269,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
   }
 
   void _openFromNotification(String contact) {
-    if (_controller.session == null) {
+    if (_controller.devices?.setup != DeviceSetup.ready) {
       _pendingContact = contact;
     } else {
       unawaited(_controller.openDirect(contact));
@@ -279,9 +286,6 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     try {
       await action();
       _password.clear();
-      final contact = _pendingContact;
-      _pendingContact = null;
-      if (contact != null) unawaited(_controller.openDirect(contact));
     } catch (error) {
       _authError = readableError(error);
     } finally {
@@ -484,6 +488,13 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
             return const Center(child: CircularProgressIndicator());
           }
           if (_controller.session == null) return _account(wide);
+          final devices = _controller.devices;
+          if (devices != null && devices.setup != DeviceSetup.ready) {
+            return DeviceSetupScreen(
+              devices: devices,
+              onSignOut: () => unawaited(_controller.signOut()),
+            );
+          }
           if (_controller.conversation == null) return _home(null);
           if (_controller.callState != CallState.idle) return _call();
           final summary = _controller.callSession.summary;
@@ -599,6 +610,9 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
             unawaited(_controller.setBlocked(contact, false)),
       ),
     ),
+    onShowDevices: () => unawaited(showDevices(context, _controller.devices!)),
+    onShowBackup: () =>
+        unawaited(showBackupSheet(context, _controller.devices!)),
     appLockEnabled: widget.lock.enabled,
     onAppLock: () => unawaited(
       showAppLockDialog(context, widget.lock).then((_) {

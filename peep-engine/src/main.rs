@@ -14,9 +14,11 @@ use tokio::{
 
 mod api;
 mod auth;
+mod backups;
 mod blocks;
 mod conference;
 mod db;
+mod devices;
 mod groups;
 mod http;
 mod keys;
@@ -28,9 +30,11 @@ mod sfu;
 mod websocket;
 
 use auth::AuthStore;
+use backups::BackupStore;
 use blocks::BlockStore;
 use conference::ConferenceStore;
 use db::Database;
+use devices::DeviceStore;
 use groups::GroupStore;
 use http::Request;
 use keys::KeyStore;
@@ -55,6 +59,8 @@ pub struct AppState {
     limits: Arc<RateLimiter>,
     mailbox: MailboxStore,
     blocks: BlockStore,
+    devices: DeviceStore,
+    backups: BackupStore,
     schedule: ScheduleStore,
     sfu: SfuServer,
     /// Read the client address from X-Forwarded-For. Only safe behind a proxy.
@@ -81,6 +87,8 @@ impl AppState {
             limits: Arc::default(),
             mailbox: MailboxStore::new(database.clone()),
             schedule: ScheduleStore::new(database.clone()),
+            devices: DeviceStore::new(database.clone()),
+            backups: BackupStore::new(database.clone()),
             blocks: BlockStore::new(database),
             sfu: SfuServer::new(track_ready_tx)?,
             trust_proxy: std::env::var("PEEP_TRUST_PROXY").as_deref() == Ok("1"),
@@ -99,7 +107,12 @@ async fn main() -> io::Result<()> {
         let mut ticks = interval(PURGE_INTERVAL);
         loop {
             ticks.tick().await;
-            for result in [purge.auth.purge_expired(), purge.mailbox.purge_expired()] {
+            for result in [
+                purge.auth.purge_expired(),
+                purge.mailbox.purge_expired(),
+                purge.devices.purge_expired(),
+                purge.backups.purge_expired(),
+            ] {
                 if let Err(error) = result {
                     eprintln!("could not purge expired records: {error}");
                 }

@@ -1,6 +1,7 @@
 //! Encrypted messages waiting for someone who is offline.
 //!
-//! Nothing is deleted until the recipient acknowledges it, so a socket that
+//! Each device has its own queue; what an account sends is also queued for its
+//! other devices. Nothing is deleted until the device acknowledges it, so a socket that
 //! drops mid-delivery cannot lose messages. "Silent" payloads (receipts,
 //! attachment chunks) are delivered but never counted as unread or announced.
 
@@ -10,7 +11,10 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::db::{Database, to_io_error, unix_seconds};
+use crate::{
+    db::{Database, to_io_error, unix_seconds},
+    devices::Recipient,
+};
 
 const MAX_STORED_MESSAGES_PER_ROOM: i64 = 5000;
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -29,6 +33,24 @@ pub struct MailboxSummary {
     pub updated_at: i64,
 }
 
+struct Tables {
+    deliveries: &'static str,
+    messages: &'static str,
+    /// The column naming the conversation.
+    room: &'static str,
+}
+
+const DIRECT: Tables = Tables {
+    deliveries: "mailbox_deliveries",
+    messages: "mailbox_messages",
+    room: "room",
+};
+const GROUP: Tables = Tables {
+    deliveries: "group_deliveries",
+    messages: "group_messages",
+    room: "group_id",
+};
+
 impl MailboxStore {
     pub fn new(database: Database) -> Self {
         Self { database }
@@ -41,9 +63,11 @@ impl MailboxStore {
         sender: &str,
         payload: &Value,
         silent: bool,
+        recipients: &[Recipient],
     ) -> io::Result<String> {
         let created_at = unix_seconds();
-        let connection = self.database.lock()?;
+        let mut database = self.database.lock()?;
+        let connection = database.transaction().map_err(to_io_error)?;
         connection
             .execute(
                 "INSERT INTO mailbox_messages (room, sender, payload, created_at, silent)
@@ -52,6 +76,15 @@ impl MailboxStore {
             )
             .map_err(to_io_error)?;
         let id = connection.last_insert_rowid();
+        for (username, device) in recipients {
+            connection
+                .execute(
+                    "INSERT INTO mailbox_deliveries (username, device, room, message_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![username, device, room, id],
+                )
+                .map_err(to_io_error)?;
+        }
         connection
             .execute(
                 "DELETE FROM mailbox_messages WHERE room = ?1 AND id <= (
@@ -60,49 +93,108 @@ impl MailboxStore {
                 params![room, MAX_STORED_MESSAGES_PER_ROOM],
             )
             .map_err(to_io_error)?;
+        connection.commit().map_err(to_io_error)?;
         Ok(stored_frame("stored", id, sender, payload, created_at))
     }
 
-    pub fn pending(&self, room: &str, peer: &str) -> io::Result<Vec<String>> {
+    pub fn pending(&self, room: &str, username: &str, device: &str) -> io::Result<Vec<String>> {
         self.frames(
             "stored",
-            "SELECT id, sender, payload, created_at FROM mailbox_messages
-             WHERE room = ?1 AND sender != ?2 ORDER BY id ASC",
+            "SELECT id, sender, payload, created_at FROM mailbox_deliveries
+             JOIN mailbox_messages ON id = message_id
+             WHERE mailbox_deliveries.room = ?1 AND username = ?2 AND device = ?3
+             ORDER BY id ASC",
             room,
-            peer,
+            username,
+            device,
         )
     }
 
-    pub fn acknowledge(&self, room: &str, peer: &str, up_to: i64) -> io::Result<()> {
-        self.database
-            .lock()?
-            .execute(
-                "DELETE FROM mailbox_messages WHERE room = ?1 AND sender != ?2 AND id <= ?3",
-                params![room, peer, up_to],
-            )
-            .map_err(to_io_error)?;
-        Ok(())
+    /// Removes what `device` has received. If the user also `read` it, their
+    /// other devices no longer count it as unread; returns whether that
+    /// changed anything.
+    pub fn acknowledge(
+        &self,
+        room: &str,
+        username: &str,
+        device: &str,
+        up_to: i64,
+        read: bool,
+    ) -> io::Result<bool> {
+        self.acknowledge_in(&DIRECT, room, username, device, up_to, read)
     }
 
-    pub fn list_for_peer(&self, peer: &str) -> io::Result<Vec<MailboxSummary>> {
-        // Usernames cannot contain ':', '%' or '*', but '_' is a LIKE wildcard:
-        // match rooms with GLOB, which treats it literally.
+    fn acknowledge_in(
+        &self,
+        tables: &Tables,
+        room: &str,
+        username: &str,
+        device: &str,
+        up_to: i64,
+        read: bool,
+    ) -> io::Result<bool> {
+        let Tables {
+            deliveries,
+            messages,
+            room: column,
+        } = tables;
+        let mut connection = self.database.lock()?;
+        let transaction = connection.transaction().map_err(to_io_error)?;
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {deliveries} WHERE username = ?1 AND device = ?2
+                       AND {column} = ?3 AND message_id <= ?4"
+                ),
+                params![username, device, room, up_to],
+            )
+            .map_err(to_io_error)?;
+        let quieted = if read {
+            transaction
+                .execute(
+                    &format!(
+                        "UPDATE {deliveries} SET quiet = 1 WHERE username = ?1
+                           AND {column} = ?2 AND message_id <= ?3 AND quiet = 0"
+                    ),
+                    params![username, room, up_to],
+                )
+                .map_err(to_io_error)?
+        } else {
+            0
+        };
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {messages} WHERE {column} = ?1 AND id <= ?2
+                       AND NOT EXISTS (SELECT 1 FROM {deliveries} WHERE message_id = id)"
+                ),
+                params![room, up_to],
+            )
+            .map_err(to_io_error)?;
+        transaction.commit().map_err(to_io_error)?;
+        Ok(quieted > 0)
+    }
+
+    /// Conversations with something waiting for `device`. The unread count is
+    /// zero when the user wrote or read all of it on another device.
+    pub fn list_for_peer(&self, username: &str, device: &str) -> io::Result<Vec<MailboxSummary>> {
         let connection = self.database.lock()?;
         let mut statement = connection
             .prepare(
-                "SELECT room, sender, COUNT(*), MAX(created_at) FROM mailbox_messages
-                 WHERE sender != ?1 AND silent = 0
-                   AND (room GLOB 'dm:' || ?1 || ':*' OR room GLOB 'dm:*:' || ?1)
-                 GROUP BY room, sender ORDER BY MAX(created_at) DESC",
+                "SELECT mailbox_deliveries.room, SUM(sender != ?1 AND quiet = 0), MAX(created_at)
+                 FROM mailbox_deliveries JOIN mailbox_messages ON id = message_id
+                 WHERE username = ?1 AND device = ?2 AND silent = 0
+                 GROUP BY mailbox_deliveries.room ORDER BY MAX(created_at) DESC",
             )
             .map_err(to_io_error)?;
         statement
-            .query_map(params![peer], |row| {
+            .query_map(params![username, device], |row| {
+                let room: String = row.get(0)?;
                 Ok(MailboxSummary {
-                    room: row.get(0)?,
-                    contact_username: row.get(1)?,
-                    unread_count: row.get(2)?,
-                    updated_at: row.get(3)?,
+                    contact_username: contact_in(&room, username).to_string(),
+                    room,
+                    unread_count: row.get(1)?,
+                    updated_at: row.get(2)?,
                 })
             })
             .map_err(to_io_error)?
@@ -112,15 +204,21 @@ impl MailboxStore {
 
     /// Returns the newest opaque payload for a direct conversation without
     /// marking it read, so Android can preview it on-device.
-    pub fn latest_for_peer_contact(&self, peer: &str, contact: &str) -> io::Result<Option<Value>> {
+    pub fn latest_for_peer_contact(
+        &self,
+        peer: &str,
+        device: &str,
+        contact: &str,
+    ) -> io::Result<Option<Value>> {
         let payload = self
             .database
             .lock()?
             .query_row(
-                "SELECT payload FROM mailbox_messages
-                 WHERE room = ?1 AND sender = ?2 AND silent = 0
+                "SELECT payload FROM mailbox_deliveries JOIN mailbox_messages ON id = message_id
+                 WHERE mailbox_deliveries.room = ?1 AND username = ?2 AND device = ?3
+                   AND sender = ?4 AND silent = 0 AND quiet = 0
                  ORDER BY id DESC LIMIT 1",
-                params![direct_room(peer, contact), contact],
+                params![direct_room(peer, contact), peer, device, contact],
                 |row| row.get::<_, String>(0),
             )
             .optional()
@@ -130,7 +228,7 @@ impl MailboxStore {
             .transpose()
     }
 
-    /// Queues one group payload for every listed member and returns the frame
+    /// Queues one group payload for every listed device and returns the frame
     /// that delivers it.
     pub fn store_group(
         &self,
@@ -138,7 +236,7 @@ impl MailboxStore {
         sender: &str,
         payload: &Value,
         silent: bool,
-        recipients: &[String],
+        recipients: &[Recipient],
     ) -> io::Result<String> {
         let created_at = unix_seconds();
         let mut connection = self.database.lock()?;
@@ -157,12 +255,12 @@ impl MailboxStore {
             )
             .map_err(to_io_error)?;
         let id = transaction.last_insert_rowid();
-        for recipient in recipients {
+        for (username, device) in recipients {
             transaction
                 .execute(
-                    "INSERT INTO group_deliveries (username, group_id, message_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![recipient, group_id, id],
+                    "INSERT INTO group_deliveries (username, device, group_id, message_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![username, device, group_id, id],
                 )
                 .map_err(to_io_error)?;
         }
@@ -184,38 +282,34 @@ impl MailboxStore {
         ))
     }
 
-    pub fn pending_group(&self, group_id: &str, peer: &str) -> io::Result<Vec<String>> {
+    pub fn pending_group(
+        &self,
+        group_id: &str,
+        username: &str,
+        device: &str,
+    ) -> io::Result<Vec<String>> {
         self.frames(
             "group-stored",
-            "SELECT group_messages.id, sender, payload, created_at
-             FROM group_deliveries
-             JOIN group_messages ON group_messages.id = group_deliveries.message_id
-             WHERE group_deliveries.group_id = ?1 AND username = ?2
-             ORDER BY group_messages.id ASC",
+            "SELECT id, sender, payload, created_at FROM group_deliveries
+             JOIN group_messages ON id = message_id
+             WHERE group_deliveries.group_id = ?1 AND username = ?2 AND device = ?3
+             ORDER BY id ASC",
             group_id,
-            peer,
+            username,
+            device,
         )
     }
 
-    pub fn acknowledge_group(&self, group_id: &str, peer: &str, up_to: i64) -> io::Result<()> {
-        let mut connection = self.database.lock()?;
-        let transaction = connection.transaction().map_err(to_io_error)?;
-        transaction
-            .execute(
-                "DELETE FROM group_deliveries
-                 WHERE username = ?1 AND group_id = ?2 AND message_id <= ?3",
-                params![peer, group_id, up_to],
-            )
-            .map_err(to_io_error)?;
-        transaction
-            .execute(
-                "DELETE FROM group_messages WHERE group_id = ?1 AND id <= ?2
-                   AND NOT EXISTS (SELECT 1 FROM group_deliveries
-                                   WHERE message_id = group_messages.id)",
-                params![group_id, up_to],
-            )
-            .map_err(to_io_error)?;
-        transaction.commit().map_err(to_io_error)
+    /// Like [`Self::acknowledge`], for a group.
+    pub fn acknowledge_group(
+        &self,
+        group_id: &str,
+        username: &str,
+        device: &str,
+        up_to: i64,
+        read: bool,
+    ) -> io::Result<bool> {
+        self.acknowledge_in(&GROUP, group_id, username, device, up_to, read)
     }
 
     pub fn purge_expired(&self) -> io::Result<()> {
@@ -229,14 +323,38 @@ impl MailboxStore {
                 )
                 .map_err(to_io_error)?;
         }
+        // Left behind when a device that never fetched them was signed out.
+        for Tables {
+            deliveries,
+            messages,
+            ..
+        } in [DIRECT, GROUP]
+        {
+            connection
+                .execute(
+                    &format!(
+                        "DELETE FROM {messages} WHERE NOT EXISTS (
+                             SELECT 1 FROM {deliveries} WHERE message_id = id)"
+                    ),
+                    [],
+                )
+                .map_err(to_io_error)?;
+        }
         Ok(())
     }
 
-    fn frames(&self, kind: &str, sql: &str, first: &str, second: &str) -> io::Result<Vec<String>> {
+    fn frames(
+        &self,
+        kind: &str,
+        sql: &str,
+        room: &str,
+        username: &str,
+        device: &str,
+    ) -> io::Result<Vec<String>> {
         let connection = self.database.lock()?;
         let mut statement = connection.prepare(sql).map_err(to_io_error)?;
         let rows = statement
-            .query_map(params![first, second], |row| {
+            .query_map(params![room, username, device], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -273,6 +391,14 @@ pub fn direct_room(first: &str, second: &str) -> String {
     }
 }
 
+/// The other person in a direct room. Usernames cannot contain ':'.
+fn contact_in<'a>(room: &'a str, username: &str) -> &'a str {
+    room.split(':')
+        .skip(1)
+        .find(|name| *name != username)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,52 +407,74 @@ mod tests {
         MailboxStore::new(Database::open(":memory:").unwrap())
     }
 
+    fn to(username: &str, device: &str) -> Recipient {
+        (username.into(), device.into())
+    }
+
     #[test]
     fn messages_survive_until_acknowledged() {
         let mailbox = store();
         let room = direct_room("bob", "alice");
+        let recipients = [to("bob", "phone"), to("bob", "laptop"), to("alice", "tv")];
         let first: Value = serde_json::from_str(
             &mailbox
-                .store(&room, "alice", &json!({"n": 1}), false)
+                .store(&room, "alice", &json!({"n": 1}), false, &recipients)
                 .unwrap(),
         )
         .unwrap();
         mailbox
-            .store(&room, "alice", &json!({"n": 2}), false)
+            .store(&room, "alice", &json!({"n": 2}), false, &recipients)
             .unwrap();
 
-        assert_eq!(mailbox.pending(&room, "bob").unwrap().len(), 2);
-        assert_eq!(mailbox.pending(&room, "bob").unwrap().len(), 2);
-        // A sender can neither read back nor acknowledge their own messages.
-        assert!(mailbox.pending(&room, "alice").unwrap().is_empty());
-        mailbox.acknowledge(&room, "alice", i64::MAX).unwrap();
-
+        let pending = |device: &str| mailbox.pending(&room, "bob", device).unwrap();
+        assert_eq!(pending("phone").len(), 2);
+        assert_eq!(pending("phone").len(), 2);
+        // A sender cannot acknowledge for someone else.
         mailbox
-            .acknowledge(&room, "bob", first["id"].as_i64().unwrap())
+            .acknowledge(&room, "alice", "phone", i64::MAX, true)
             .unwrap();
-        let rest = mailbox.pending(&room, "bob").unwrap();
+        let first = first["id"].as_i64().unwrap();
+        mailbox
+            .acknowledge(&room, "bob", "phone", first, false)
+            .unwrap();
+        let rest = pending("phone");
         assert_eq!(rest.len(), 1);
         assert!(rest[0].contains("\"n\":2"));
+
+        // Another device still gets both, but reading one is enough.
+        let unread = |device: &str| mailbox.list_for_peer("bob", device).unwrap()[0].unread_count;
+        assert_eq!((pending("laptop").len(), unread("laptop")), (2, 2));
+        assert!(
+            mailbox
+                .acknowledge(&room, "bob", "phone", first, true)
+                .unwrap()
+        );
+        assert_eq!((pending("laptop").len(), unread("laptop")), (2, 1));
+        let own = mailbox.list_for_peer("alice", "tv").unwrap();
+        assert_eq!(
+            (own[0].contact_username.as_str(), own[0].unread_count),
+            ("bob", 0)
+        );
     }
 
     #[test]
     fn unread_counts_skip_silent_payloads_and_lookalike_names() {
         let mailbox = store();
         let room = direct_room("al_ce", "bob");
-        mailbox
-            .store(&room, "bob", &json!({"text": 1}), false)
-            .unwrap();
-        mailbox
-            .store(&room, "bob", &json!({"receipt": 1}), true)
-            .unwrap();
+        let recipients = [to("al_ce", "")];
+        for (payload, silent) in [(json!({"text": 1}), false), (json!({"receipt": 1}), true)] {
+            mailbox
+                .store(&room, "bob", &payload, silent, &recipients)
+                .unwrap();
+        }
 
-        let summaries = mailbox.list_for_peer("al_ce").unwrap();
+        let summaries = mailbox.list_for_peer("al_ce", "").unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].unread_count, 1);
         assert_eq!(summaries[0].contact_username, "bob");
-        assert!(mailbox.list_for_peer("alice").unwrap().is_empty());
+        assert!(mailbox.list_for_peer("alice", "").unwrap().is_empty());
         assert_eq!(
-            mailbox.latest_for_peer_contact("al_ce", "bob").unwrap(),
+            mailbox.latest_for_peer_contact("al_ce", "", "bob").unwrap(),
             Some(json!({"text": 1}))
         );
     }
@@ -343,21 +491,19 @@ mod tests {
             )
             .unwrap();
         let mailbox = MailboxStore::new(database.clone());
+        let recipients = [to("bob", ""), to("carol", "")];
         mailbox
-            .store_group(
-                "g",
-                "alice",
-                &json!({}),
-                false,
-                &["bob".into(), "carol".into()],
-            )
+            .store_group("g", "alice", &json!({}), false, &recipients)
             .unwrap();
-        assert_eq!(mailbox.pending_group("g", "bob").unwrap().len(), 1);
-        assert!(mailbox.pending_group("g", "alice").unwrap().is_empty());
-        mailbox.acknowledge_group("g", "bob", i64::MAX).unwrap();
-        assert!(mailbox.pending_group("g", "bob").unwrap().is_empty());
-        assert_eq!(mailbox.pending_group("g", "carol").unwrap().len(), 1);
-        mailbox.acknowledge_group("g", "carol", i64::MAX).unwrap();
+        let pending = |name: &str| mailbox.pending_group("g", name, "").unwrap().len();
+        assert_eq!((pending("bob"), pending("alice")), (1, 0));
+        mailbox
+            .acknowledge_group("g", "bob", "", i64::MAX, true)
+            .unwrap();
+        assert_eq!((pending("bob"), pending("carol")), (0, 1));
+        mailbox
+            .acknowledge_group("g", "carol", "", i64::MAX, true)
+            .unwrap();
         let left: i64 = database
             .lock()
             .unwrap()

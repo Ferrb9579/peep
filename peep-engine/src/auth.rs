@@ -7,13 +7,18 @@ use argon2::{
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::db::{
-    Database, forbidden, hash_token, invalid, random_id, to_io_error, unix_seconds, user_id,
+use crate::{
+    db::{
+        Database, forbidden, hash_token, invalid, random_id, require_user_id, to_io_error,
+        unix_seconds, user_id,
+    },
+    devices::{other_sessions, remove_session},
 };
 
 const DAY: i64 = 24 * 60 * 60;
 /// Sessions expire after this much inactivity.
 const SESSION_IDLE_SECONDS: i64 = 60 * DAY;
+const MAX_DEVICE_NAME: usize = 64;
 
 /// Verified when a username is unknown so that both login failures cost the same.
 static DUMMY_HASH: LazyLock<String> =
@@ -29,6 +34,11 @@ pub struct AuthSession {
     pub token: String,
     pub username: String,
     pub email: String,
+    /// Identifies this session among the account's devices.
+    pub device: String,
+    /// Whether this device has the account's keys.
+    #[serde(skip)]
+    pub linked: bool,
 }
 
 impl AuthStore {
@@ -36,7 +46,13 @@ impl AuthStore {
         Self { database }
     }
 
-    pub fn register(&self, email: &str, username: &str, password: &str) -> io::Result<AuthSession> {
+    pub fn register(
+        &self,
+        email: &str,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> io::Result<AuthSession> {
         let email = normalize_email(email)?;
         let username = normalize_username(username)?;
         validate_password(password)?;
@@ -78,17 +94,25 @@ impl AuthStore {
                 params![email, username, password_hash, created_at],
             )
             .map_err(to_io_error)?;
-        let token = insert_session(&transaction, transaction.last_insert_rowid())?;
+        let (token, device) =
+            insert_session(&transaction, transaction.last_insert_rowid(), device_name)?;
         transaction.commit().map_err(to_io_error)?;
 
         Ok(AuthSession {
             token,
             username,
             email,
+            device,
+            linked: false,
         })
     }
 
-    pub fn login(&self, username: &str, password: &str) -> io::Result<Option<AuthSession>> {
+    pub fn login(
+        &self,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> io::Result<Option<AuthSession>> {
         let username = normalize_username(username)?;
         let user = self
             .database
@@ -114,11 +138,13 @@ impl AuthStore {
         if !verify_password(password, &password_hash)? {
             return Ok(None);
         }
-        let token = insert_session(&*self.database.lock()?, user_id)?;
+        let (token, device) = insert_session(&*self.database.lock()?, user_id, device_name)?;
         Ok(Some(AuthSession {
             token,
             username,
             email,
+            device,
+            linked: false,
         }))
     }
 
@@ -129,7 +155,8 @@ impl AuthStore {
         let connection = self.database.lock()?;
         let found = connection
             .query_row(
-                "SELECT users.username, users.email, sessions.last_used_at
+                "SELECT users.username, users.email, sessions.last_used_at,
+                        sessions.id, sessions.linked
                  FROM sessions
                  JOIN users ON users.id = sessions.user_id
                  WHERE sessions.token = ?1 AND sessions.last_used_at > ?2",
@@ -140,6 +167,8 @@ impl AuthStore {
                             token: token.to_string(),
                             username: row.get(0)?,
                             email: row.get(1)?,
+                            device: row.get(3)?,
+                            linked: row.get(4)?,
                         },
                         row.get::<_, i64>(2)?,
                     ))
@@ -161,24 +190,14 @@ impl AuthStore {
         Ok(Some(session))
     }
 
-    pub fn logout(&self, token: &str) -> io::Result<()> {
-        self.database
-            .lock()?
-            .execute(
-                "DELETE FROM sessions WHERE token = ?1",
-                params![hash_token(token)],
-            )
-            .map_err(to_io_error)?;
-        Ok(())
-    }
-
-    /// Replaces the password and signs out every other device.
+    /// Replaces the password and signs out every other device, whose
+    /// ids are returned.
     pub fn change_password(
         &self,
         session: &AuthSession,
         current: &str,
         replacement: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<String>> {
         validate_password(replacement)?;
         let password_hash: String = self
             .database
@@ -201,14 +220,13 @@ impl AuthStore {
                 params![replacement_hash, session.username],
             )
             .map_err(to_io_error)?;
-        transaction
-            .execute(
-                "DELETE FROM sessions
-                 WHERE user_id = (SELECT id FROM users WHERE username = ?1) AND token != ?2",
-                params![session.username, hash_token(&session.token)],
-            )
-            .map_err(to_io_error)?;
-        transaction.commit().map_err(to_io_error)
+        let user_id = require_user_id(&transaction, &session.username)?;
+        let others = other_sessions(&transaction, user_id, &session.device)?;
+        for device in &others {
+            remove_session(&transaction, &session.username, device)?;
+        }
+        transaction.commit().map_err(to_io_error)?;
+        Ok(others)
     }
 
     pub fn user_exists(&self, username: &str) -> io::Result<bool> {
@@ -217,28 +235,52 @@ impl AuthStore {
     }
 
     pub fn purge_expired(&self) -> io::Result<()> {
-        self.database
-            .lock()?
-            .execute(
-                "DELETE FROM sessions WHERE last_used_at <= ?1",
-                params![unix_seconds() - SESSION_IDLE_SECONDS],
-            )
-            .map_err(to_io_error)?;
-        Ok(())
+        let mut connection = self.database.lock()?;
+        let transaction = connection.transaction().map_err(to_io_error)?;
+        let expired = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT username, sessions.id FROM sessions
+                     JOIN users ON users.id = user_id WHERE last_used_at <= ?1",
+                )
+                .map_err(to_io_error)?;
+            statement
+                .query_map(params![unix_seconds() - SESSION_IDLE_SECONDS], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(to_io_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(to_io_error)?
+        };
+        for (username, device) in expired {
+            remove_session(&transaction, &username, &device)?;
+        }
+        transaction.commit().map_err(to_io_error)
     }
 }
 
-fn insert_session(connection: &rusqlite::Connection, user_id: i64) -> io::Result<String> {
+fn insert_session(
+    connection: &rusqlite::Connection,
+    user_id: i64,
+    device_name: &str,
+) -> io::Result<(String, String)> {
     let token = random_id(32);
+    let device = random_id(12);
+    let name: String = device_name
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_DEVICE_NAME)
+        .collect();
     let now = unix_seconds();
     connection
         .execute(
-            "INSERT INTO sessions (token, user_id, created_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?3)",
-            params![hash_token(&token), user_id, now],
+            "INSERT INTO sessions (token, user_id, created_at, last_used_at, id, name)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+            params![hash_token(&token), user_id, now, device, name],
         )
         .map_err(to_io_error)?;
-    Ok(token)
+    Ok((token, device))
 }
 
 fn normalize_email(email: &str) -> io::Result<String> {
@@ -299,10 +341,10 @@ mod tests {
     fn duplicate_registration_is_readable_and_keeps_original_account() {
         let store = store();
         store
-            .register("alice@example.invalid", "alice", "password123")
+            .register("alice@example.invalid", "alice", "password123", "")
             .unwrap();
         let duplicate_username = store
-            .register("other@example.invalid", "ALICE", "different123")
+            .register("other@example.invalid", "ALICE", "different123", "")
             .unwrap_err();
         assert_eq!(duplicate_username.kind(), io::ErrorKind::AlreadyExists);
         assert!(
@@ -311,13 +353,13 @@ mod tests {
                 .contains("username is already taken")
         );
         let duplicate_email = store
-            .register("alice@example.invalid", "other", "different123")
+            .register("alice@example.invalid", "other", "different123", "")
             .unwrap_err();
         assert!(duplicate_email.to_string().contains("email already exists"));
-        assert!(store.login("alice", "password123").unwrap().is_some());
-        assert!(store.login("alice", "different123").unwrap().is_none());
+        assert!(store.login("alice", "password123", "").unwrap().is_some());
+        assert!(store.login("alice", "different123", "").unwrap().is_none());
         store
-            .register("other@example.invalid", "other", "different123")
+            .register("other@example.invalid", "other", "different123", "")
             .unwrap();
     }
 
@@ -325,13 +367,14 @@ mod tests {
     fn logout_password_change_and_expiry_revoke_sessions() {
         let store = store();
         let first = store
-            .register("alice@example.invalid", "alice", "password123")
+            .register("alice@example.invalid", "alice", "password123", "")
             .unwrap();
-        let second = store.login("alice", "password123").unwrap().unwrap();
-        store.logout(&second.token).unwrap();
+        let second = store.login("alice", "password123", "").unwrap().unwrap();
+        let devices = crate::devices::DeviceStore::new(store.database.clone());
+        devices.remove("alice", &second.device).unwrap();
         assert!(store.session(&second.token).unwrap().is_none());
 
-        let third = store.login("alice", "password123").unwrap().unwrap();
+        let third = store.login("alice", "password123", "").unwrap().unwrap();
         assert_eq!(
             store
                 .change_password(&first, "wrong", "newpassword1")
@@ -339,12 +382,15 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        store
-            .change_password(&first, "password123", "newpassword1")
-            .unwrap();
+        assert_eq!(
+            store
+                .change_password(&first, "password123", "newpassword1")
+                .unwrap(),
+            [third.device]
+        );
         assert!(store.session(&first.token).unwrap().is_some());
         assert!(store.session(&third.token).unwrap().is_none());
-        assert!(store.login("alice", "password123").unwrap().is_none());
+        assert!(store.login("alice", "password123", "").unwrap().is_none());
 
         store
             .database

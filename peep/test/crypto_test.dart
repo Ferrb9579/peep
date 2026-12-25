@@ -170,39 +170,46 @@ void main() {
       bob = _Side('bob');
     });
 
-    test('drops the handshake once the contact has replied', () async {
+    test('any device of the contact can read any message', () async {
       final a = await alice.talkTo(bob);
       final b = await bob.talkTo(alice);
-      final first = await a.encrypt({'text': 'one'});
-      expect(first['handshake'], isNotNull);
-      expect((await b.decrypt(first))['text'], 'one');
-      final reply = await b.encrypt({'text': 'two'});
-      expect(reply['handshake'], isNull);
-      expect((await a.decrypt(reply))['text'], 'two');
-      expect((await a.encrypt({}))['handshake'], isNull);
+      expect(
+        (await b.decrypt(await a.encrypt({'text': 'one'})))['text'],
+        'one',
+      );
+      expect(
+        (await a.decrypt(await b.encrypt({'text': 'two'})))['text'],
+        'two',
+      );
+      final later = await a.encrypt({'text': 'three'});
+      final other = SecureSession(
+        vault: KeyVault('bob', store: MemorySecretStore()),
+        contact: 'alice',
+        identity: await bob.vault.identity(),
+        peer: (await alice.vault.identity()).public,
+      );
+      expect((await other.decrypt(later))['text'], 'three');
     });
 
-    test('converges when both people write first', () async {
+    test('each device keeps writing with its own key', () async {
       final a = await alice.talkTo(bob);
       final b = await bob.talkTo(alice);
       final fromA = await a.encrypt({'text': 'a'});
       final fromB = await b.encrypt({'text': 'b'});
       expect((await a.decrypt(fromB))['text'], 'b');
       expect((await b.decrypt(fromA))['text'], 'a');
-      for (var i = 0; i < 2; i++) {
-        await b.decrypt(await a.encrypt({}));
-        await a.decrypt(await b.encrypt({}));
-      }
-      expect((await a.encrypt({}))['kid'], (await b.encrypt({}))['kid']);
+      expect((await a.encrypt({}))['kid'], fromA['kid']);
+      expect((await b.encrypt({}))['kid'], fromB['kid']);
+      expect(fromA['kid'], isNot(fromB['kid']));
     });
 
     test('continues after a restart', () async {
-      final b = await bob.talkTo(alice);
-      await b.decrypt(await (await alice.talkTo(bob)).encrypt({}));
-      final reply = await (await bob.talkTo(alice)).encrypt({'text': 'back'});
-      expect(reply['handshake'], isNull);
+      final first = await (await bob.talkTo(alice)).encrypt({});
       final a = await alice.talkTo(bob);
-      expect((await a.decrypt(reply))['text'], 'back');
+      await a.decrypt(first);
+      final later = await (await bob.talkTo(alice)).encrypt({'text': 'back'});
+      expect(later['kid'], first['kid']);
+      expect((await a.decrypt(later))['text'], 'back');
     });
 
     test('rejects reflected, altered and unknown messages', () async {
