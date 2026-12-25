@@ -1,9 +1,10 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'interaction_feedback.dart';
+
 import '../peer.dart';
+import 'chat_backdrop.dart';
+import 'interaction_feedback.dart';
+import 'message_bubble.dart';
 import 'peep_theme.dart';
 
 class ConversationHeader extends StatelessWidget {
@@ -25,6 +26,10 @@ class ConversationHeader extends StatelessWidget {
     this.besideList = false,
     this.onSecurity,
     this.onSearch,
+    this.pinned = false,
+    this.muted = false,
+    this.onTogglePin,
+    this.onToggleMute,
   });
 
   final String room;
@@ -45,6 +50,10 @@ class ConversationHeader extends StatelessWidget {
   /// Opens encryption details; null where there is no single contact.
   final VoidCallback? onSecurity;
   final VoidCallback? onSearch;
+  final bool pinned;
+  final bool muted;
+  final VoidCallback? onTogglePin;
+  final VoidCallback? onToggleMute;
   final VoidCallback onBack;
   final VoidCallback onReconnect;
   final VoidCallback onStartCall;
@@ -137,6 +146,16 @@ class ConversationHeader extends StatelessWidget {
                 value: onSearch,
                 child: const Text('Search messages'),
               ),
+            if (onTogglePin case final onTogglePin?)
+              PopupMenuItem(
+                value: onTogglePin,
+                child: Text(pinned ? 'Unpin chat' : 'Pin chat'),
+              ),
+            if (onToggleMute case final onToggleMute?)
+              PopupMenuItem(
+                value: onToggleMute,
+                child: Text(muted ? 'Unmute chat' : 'Mute chat'),
+              ),
             if (canReconnect)
               PopupMenuItem(
                 value: onReconnect,
@@ -172,6 +191,13 @@ class ConversationPanel extends StatefulWidget {
     this.banner,
     this.searchRequests,
     this.group = false,
+    this.username = '',
+    this.scheduledCount = 0,
+    this.onSchedule,
+    this.onShowScheduled,
+    this.onReact,
+    this.onEdit,
+    this.onDelete,
   });
 
   final List<ChatMessage> messages;
@@ -194,6 +220,20 @@ class ConversationPanel extends StatefulWidget {
 
   /// Whether to name the sender of received messages.
   final bool group;
+
+  /// The signed-in user, to tell their reactions apart.
+  final String username;
+
+  /// How many messages wait to be delivered later.
+  final int scheduledCount;
+
+  /// Asks when to send the text in the composer.
+  final VoidCallback? onSchedule;
+  final VoidCallback? onShowScheduled;
+  final void Function(ChatMessage message, String emoji)? onReact;
+  final void Function(ChatMessage message, String text)? onEdit;
+  final void Function(ChatMessage message, {required bool forEveryone})?
+  onDelete;
 
   @override
   State<ConversationPanel> createState() => _ConversationPanelState();
@@ -433,12 +473,17 @@ class _ConversationPanelState extends State<ConversationPanel> {
                 ),
               Padding(
                 padding: EdgeInsets.only(top: first ? 12 : 2),
-                child: _MessageBubble(
+                child: MessageBubble(
+                  key: message.id == null ? null : ValueKey(message.id),
                   message: message,
+                  username: widget.username,
                   showSender: widget.group && first,
                   last: next == null || !_sameRun(message, next),
                   selectable: _desktop,
                   onQuote: widget.canType ? () => _quote(message) : null,
+                  onReact: widget.onReact,
+                  onEdit: widget.onEdit,
+                  onDelete: widget.onDelete,
                 ),
               ),
             ],
@@ -534,7 +579,9 @@ class _ConversationPanelState extends State<ConversationPanel> {
               Expanded(
                 child: Stack(
                   children: [
-                    Positioned.fill(child: _messageList(visible)),
+                    Positioned.fill(
+                      child: ChatBackdrop(child: _messageList(visible)),
+                    ),
                     if (!_searching && (_awayFromLatest || _unseen > 0))
                       Positioned(
                         right: 16,
@@ -561,6 +608,21 @@ class _ConversationPanelState extends State<ConversationPanel> {
                   ],
                 ),
               ),
+              if (widget.scheduledCount > 0)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: widget.onShowScheduled,
+                      icon: const Icon(Icons.schedule_rounded, size: 18),
+                      label: Text(
+                        '${widget.scheduledCount} scheduled '
+                        '${widget.scheduledCount == 1 ? 'message' : 'messages'}',
+                      ),
+                    ),
+                  ),
+                ),
               if (widget.typingUser != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
@@ -677,19 +739,31 @@ class _ConversationPanelState extends State<ConversationPanel> {
                 widget.canType &&
                 value.text.trim().isNotEmpty &&
                 value.composing.isCollapsed;
-            return PeepPress(
+            final send = PeepPress(
               enabled: ready,
               child: IconButton(
                 tooltip: widget.canSend ? 'Send' : 'Queue until connected',
                 onPressed: ready ? _send : null,
                 style: IconButton.styleFrom(
-                  backgroundColor: PeepColors.yellow,
+                  backgroundColor: context.peep.accent,
                   foregroundColor: PeepColors.ink,
                   disabledBackgroundColor: Colors.transparent,
                   disabledForegroundColor: context.peep.muted,
                 ),
                 icon: const Icon(Icons.arrow_upward_rounded),
               ),
+            );
+            if (!ready || widget.onSchedule == null) return send;
+            return Row(
+              children: [
+                IconButton(
+                  tooltip: 'Schedule message',
+                  onPressed: widget.onSchedule,
+                  color: context.peep.muted,
+                  icon: const Icon(Icons.schedule_rounded),
+                ),
+                send,
+              ],
             );
           },
         ),
@@ -704,317 +778,6 @@ bool _sameRun(ChatMessage first, ChatMessage second) =>
     first.sender == second.sender &&
     _sameDay(first.sentAt, second.sentAt) &&
     second.sentAt.difference(first.sentAt) < const Duration(minutes: 5);
-
-class _MessageBubble extends StatefulWidget {
-  const _MessageBubble({
-    required this.message,
-    required this.showSender,
-    required this.last,
-    required this.selectable,
-    this.onQuote,
-  });
-
-  final ChatMessage message;
-  final bool showSender;
-
-  /// Whether this ends a run, and so carries the tail.
-  final bool last;
-
-  /// Pointers select text and get a hover button; touch uses a long press.
-  final bool selectable;
-  final VoidCallback? onQuote;
-
-  @override
-  State<_MessageBubble> createState() => _MessageBubbleState();
-}
-
-class _MessageBubbleState extends State<_MessageBubble> {
-  bool _hovered = false;
-  bool _focused = false;
-  Offset _pressedAt = Offset.zero;
-
-  ChatMessage get message => widget.message;
-
-  List<PopupMenuEntry<VoidCallback>> _actions(BuildContext context) => [
-    PopupMenuItem(value: _copy, child: const Text('Copy message')),
-    if (widget.onQuote case final onQuote?)
-      PopupMenuItem(value: onQuote, child: const Text('Quote in reply')),
-  ];
-
-  Future<void> _copy() async {
-    try {
-      await Clipboard.setData(
-        ClipboardData(text: message.attachment?.name ?? message.text),
-      );
-      if (mounted) showPeepFeedback(context, 'Copied to clipboard');
-    } catch (_) {
-      if (mounted) showPeepFeedback(context, 'Could not copy the message.');
-    }
-  }
-
-  Future<void> _showActions() async {
-    unawaited(HapticFeedback.selectionClick());
-    final area = Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final action = await showMenu<VoidCallback>(
-      context: context,
-      position: RelativeRect.fromRect(
-        _pressedAt & const Size(1, 1),
-        Offset.zero & area.size,
-      ),
-      items: _actions(context),
-    );
-    action?.call();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final local = message.isLocal;
-    const round = Radius.circular(18);
-    final tail = widget.last ? const Radius.circular(5) : round;
-    final bubble = Container(
-      padding: const EdgeInsets.fromLTRB(14, 9, 12, 9),
-      decoration: BoxDecoration(
-        color: local ? context.peep.bubble : context.peep.well,
-        borderRadius: BorderRadius.only(
-          topLeft: round,
-          topRight: round,
-          bottomLeft: local ? round : tail,
-          bottomRight: local ? tail : round,
-        ),
-      ),
-      child: _content(context),
-    );
-    return Align(
-      alignment: local ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 600),
-        child: widget.selectable
-            ? MouseRegion(
-                onEnter: (_) => setState(() => _hovered = true),
-                onExit: (_) => setState(() => _hovered = false),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  textDirection: local ? TextDirection.rtl : TextDirection.ltr,
-                  children: [
-                    Flexible(
-                      child: Directionality(
-                        textDirection: TextDirection.ltr,
-                        child: bubble,
-                      ),
-                    ),
-                    _hoverActions(context),
-                  ],
-                ),
-              )
-            : Padding(
-                padding: EdgeInsets.only(
-                  left: local ? 44 : 0,
-                  right: local ? 0 : 44,
-                ),
-                child: GestureDetector(
-                  onTapDown: (details) => _pressedAt = details.globalPosition,
-                  onLongPress: _showActions,
-                  child: bubble,
-                ),
-              ),
-      ),
-    );
-  }
-
-  Widget _hoverActions(BuildContext context) => AnimatedOpacity(
-    opacity: _hovered || _focused ? 1 : 0,
-    duration: peepMotion(context),
-    alwaysIncludeSemantics: true,
-    child: Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onFocusChange: (focused) => setState(() => _focused = focused),
-      child: PopupMenuButton<VoidCallback>(
-        tooltip: 'Message actions',
-        icon: Icon(
-          Icons.more_horiz_rounded,
-          size: 20,
-          color: context.peep.muted,
-        ),
-        padding: EdgeInsets.zero,
-        style: IconButton.styleFrom(
-          minimumSize: const Size(40, 36),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-        itemBuilder: _actions,
-        onSelected: (action) => action(),
-      ),
-    ),
-  );
-
-  Widget _content(BuildContext context) {
-    final local = message.isLocal;
-    final ink = local ? context.peep.onBubble : context.peep.ink;
-    final attachment = message.attachment;
-    final style = TextStyle(color: ink, fontSize: 15, height: 1.4);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (widget.showSender && !local && message.sender != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 2),
-            child: Text(
-              message.sender!,
-              style: TextStyle(
-                color: personTextColor(context, message.sender!),
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
-              ),
-            ),
-          ),
-        // The time sits beside short messages and drops below long ones.
-        Wrap(
-          alignment: WrapAlignment.end,
-          crossAxisAlignment: WrapCrossAlignment.end,
-          spacing: 10,
-          runSpacing: 2,
-          children: [
-            if (attachment != null)
-              _AttachmentBubble(attachment: attachment, color: ink)
-            else
-              // On the web, SelectableText exposes an empty field to screen
-              // readers, so the text is provided explicitly.
-              Semantics(
-                container: true,
-                label: message.text,
-                excludeSemantics: true,
-                child: widget.selectable
-                    ? SelectableText(message.text, style: style)
-                    : Text(message.text, style: style),
-              ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Tooltip(
-                  message: MaterialLocalizations.of(
-                    context,
-                  ).formatFullDate(message.sentAt),
-                  child: Text(
-                    _compactTime(message.sentAt),
-                    style: TextStyle(
-                      color: local
-                          ? ink.withValues(alpha: .75)
-                          : context.peep.muted,
-                      fontSize: 11.5,
-                      height: 1.6,
-                    ),
-                  ),
-                ),
-                if (local && message.status != null) ...[
-                  const SizedBox(width: 4),
-                  _DeliveryMark(status: message.status!),
-                ],
-              ],
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-class _DeliveryMark extends StatelessWidget {
-  const _DeliveryMark({required this.status});
-
-  final MessageStatus status;
-
-  @override
-  Widget build(BuildContext context) {
-    final (icon, label) = switch (status) {
-      MessageStatus.sending => (Icons.schedule_rounded, 'Waiting to send'),
-      MessageStatus.sent => (Icons.done_rounded, 'Sent'),
-      MessageStatus.delivered => (Icons.done_all_rounded, 'Delivered'),
-      MessageStatus.read => (Icons.done_all_rounded, 'Read'),
-    };
-    return Tooltip(
-      message: label,
-      child: Icon(
-        icon,
-        size: 15,
-        semanticLabel: label,
-        color: status == MessageStatus.read
-            ? context.peep.read
-            : context.peep.onBubble.withValues(alpha: .7),
-      ),
-    );
-  }
-}
-
-class _AttachmentBubble extends StatelessWidget {
-  const _AttachmentBubble({required this.attachment, required this.color});
-
-  final AttachmentData attachment;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final mediaHeight = attachment.isVideo ? 220.0 : 48.0;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              attachment.isVideo
-                  ? Icons.movie_outlined
-                  : Icons.audio_file_outlined,
-              size: 20,
-              color: color,
-            ),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                attachment.name,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: color, fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '${attachment.mimeType} • ${_formatBytes(attachment.size)}',
-          style: TextStyle(color: color.withValues(alpha: 0.82)),
-        ),
-        if (attachment.viewType != null) ...[
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: SizedBox(
-              width: 460,
-              height: mediaHeight,
-              child: buildPlatformMediaView(attachment.viewType!),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  static String _formatBytes(int bytes) {
-    if (bytes < 1024) {
-      return '$bytes B';
-    }
-    final kb = bytes / 1024;
-    if (kb < 1024) {
-      return '${kb.toStringAsFixed(1)} KB';
-    }
-    final mb = kb / 1024;
-    return '${mb.toStringAsFixed(1)} MB';
-  }
-}
-
-String _compactTime(DateTime time) =>
-    '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
 
 bool _sameDay(DateTime first, DateTime second) =>
     first.year == second.year &&

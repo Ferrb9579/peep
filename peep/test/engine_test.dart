@@ -9,6 +9,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:peep/crypto/key_vault.dart';
 import 'package:peep/messaging/group_keys.dart';
 import 'package:peep/messaging/inbox_watcher.dart';
@@ -18,6 +19,18 @@ import 'package:peep/services/peep_api.dart';
 import 'package:peep/storage/encrypted_store.dart';
 
 final _binary = File('../peep-engine/target/debug/peep-engine');
+
+/// Appears to come from its own address, like a separate household.
+class _FromAddress extends http.BaseClient {
+  _FromAddress(this.address);
+  final String address;
+  final _client = http.Client();
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _client.send(request..headers['X-Forwarded-For'] = address);
+  @override
+  void close() => _client.close();
+}
 
 class _NoTransport implements PeerTransport {
   final calls = <String>[];
@@ -42,6 +55,7 @@ class _Screen {
   final messages = <ChatMessage>[];
   final transport = _NoTransport();
   final notices = <String>[];
+  final events = <(ChatEvent, String?)>[];
   var saves = 0;
   late final Messenger messenger;
   DirectMessenger get direct => messenger as DirectMessenger;
@@ -55,6 +69,8 @@ class _Screen {
         }
       }
     },
+    onEvent: (event, sender) => events.add((event, sender)),
+    onWithdrawn: (id) => messages.removeWhere((m) => m.id == id),
     persist: () async => saves++,
     onNotice: notices.add,
     onLog: (_) {},
@@ -174,11 +190,13 @@ void main() {
 
   Future<_Device> join(String prefix) async {
     final name = '$prefix${accounts++}';
-    final session = await PeepApi(uri).register(
+    final household = _FromAddress('10.0.0.$accounts');
+    final session = await PeepApi(uri, client: household).register(
       email: '$name@example.com',
       username: name,
       password: 'correct horse',
     );
+    household.close();
     final device = _Device(PeepApi(uri, token: session.token), name);
     await device.publish();
     return device;
@@ -320,6 +338,124 @@ void main() {
         );
         final b = await bob.chatWith(alice);
         await _until(() => b.texts.contains('written offline'), 'delivery');
+      });
+
+      test('scheduled messages arrive on time without their sender', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final a = await alice.chatWith(bob);
+        final soon = DateTime.now().add(const Duration(seconds: 2));
+        final later = DateTime.now().add(const Duration(hours: 2));
+        a.messenger
+          ..sendText('soon', at: soon)
+          ..sendText('changed my mind', at: later)
+          ..sendText('for later', at: later);
+        await _until(
+          () => a.messages.every((m) => m.status == MessageStatus.sent),
+          'scheduled',
+        );
+        expect(await bob.api.listMailbox(), isEmpty);
+        expect(await a.messenger.cancelScheduled(a.messages[1]), isTrue);
+        await a.messenger.close();
+
+        final b = await bob.chatWith(alice);
+        await _until(() => b.texts.isNotEmpty, 'delivery');
+        expect(DateTime.now().isBefore(soon), isFalse);
+        expect(b.texts, ['soon']);
+
+        // The rest is encrypted again when the contact changes devices.
+        final replacement = await bob.reinstalled();
+        final again = await alice.chatWith(bob, history: [a.messages[2]]);
+        expect(again.direct.trust!.changed, isTrue);
+        await again.direct.acceptNewKey();
+        await _until(() => again.direct.encryptionReady, 'new session');
+        await _until(() => again.messenger.socketOpen, 'socket');
+        expect(await again.messenger.cancelScheduled(a.messages[2]), isTrue);
+        expect(replacement.name, bob.name);
+        expect(
+          await again.messenger.cancelScheduled(a.messages.first),
+          isFalse,
+          reason: 'already delivered',
+        );
+      });
+
+      test('a group receives scheduled messages and changes', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final group = await alice.api.createGroup(
+          name: 'Trip',
+          members: [bob.name],
+        );
+        await GroupKeys(api: alice.api, vault: alice.vault).create(group);
+        final a = await alice.openGroup(group);
+        await _until(() => a.messenger.socketOpen, 'socket');
+        a.messenger.sendText(
+          'wake up',
+          at: DateTime.now().add(const Duration(seconds: 1)),
+        );
+        final b = await bob.openGroup(group);
+        await _until(() => b.texts.contains('wake up'), 'delivery');
+        b.messenger.sendEvent(
+          ChatEvent(
+            ChatEventKind.react,
+            target: b.messages.single.id!,
+            value: '👍',
+          ),
+        );
+        await _until(() => a.events.isNotEmpty, 'reaction');
+        final (event, sender) = a.events.single;
+        expect((event.target, event.value), (a.messages.single.id, '👍'));
+        expect(sender, bob.name);
+      });
+
+      test(
+        'changes wait for offline contacts without counting as unread',
+        () async {
+          final alice = await join('alice');
+          final bob = await join('bob');
+          final a = await alice.chatWith(bob);
+          a.messenger.sendText('tpyo');
+          final id = a.messages.single.id!;
+          a.messenger
+            ..sendEvent(
+              ChatEvent(ChatEventKind.edit, target: id, value: 'typo'),
+            )
+            ..sendEvent(ChatEvent(ChatEventKind.delete, target: id));
+          await _until(
+            () => a.messages.every((m) => m.status == MessageStatus.sent),
+            'stored',
+          );
+          expect((await bob.api.listMailbox()).single.unreadCount, 1);
+          final b = await bob.chatWith(alice);
+          await _until(() => b.events.length == 2, 'changes');
+          expect(b.texts, ['tpyo']);
+          expect(b.events.map((e) => e.$1.kind), [
+            ChatEventKind.edit,
+            ChatEventKind.delete,
+          ]);
+          expect(b.events.first.$1.value, 'typo');
+        },
+      );
+
+      test('read receipts and typing can be kept private', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final a = await alice.chatWith(bob);
+        final b = await bob.chatWith(alice);
+        b.messenger
+          ..readReceipts = false
+          ..typingIndicators = false;
+        a.messenger.sendText('secret?');
+        await _until(
+          () => a.messages.single.status == MessageStatus.delivered,
+          'delivery receipt',
+        );
+        b.messenger
+          ..notifyTyping()
+          ..sendText('no');
+        await _until(() => a.texts.contains('no'), 'reply');
+        expect(a.messenger.typingUser, isNull);
+        expect(a.messages.first.status, MessageStatus.delivered);
       });
 
       test('groups share a key and deliver to offline members', () async {

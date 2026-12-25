@@ -98,6 +98,16 @@ CREATE TABLE IF NOT EXISTS group_deliveries (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_group_deliveries_message ON group_deliveries(message_id);
 CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, id);
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+    sender TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    target TEXT NOT NULL,
+    is_group INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    deliver_at INTEGER NOT NULL,
+    PRIMARY KEY(sender, reference)
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_deliver_at ON scheduled_messages(deliver_at);
 ";
 
 /// One WAL connection shared by all stores. Statements are short, so a single

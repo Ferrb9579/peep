@@ -111,6 +111,39 @@ class AttachmentData {
   );
 }
 
+enum ChatEventKind { react, edit, delete }
+
+/// A change to an earlier message. [value] is the emoji (empty to take a
+/// reaction back) or the new text.
+class ChatEvent {
+  const ChatEvent(this.kind, {required this.target, this.value = ''});
+
+  final ChatEventKind kind;
+  final String target;
+  final String value;
+
+  Map<String, dynamic> toJson() => {
+    'kind': kind.name,
+    'target': target,
+    'value': value,
+  };
+
+  static ChatEvent? tryParse(Object? json) => switch (json) {
+    {
+      'kind': final String kind,
+      'target': final String target,
+      'value': final String value,
+    }
+        when ChatEventKind.values.asNameMap().containsKey(kind) =>
+      ChatEvent(
+        ChatEventKind.values.byName(kind),
+        target: target,
+        value: value,
+      ),
+    _ => null,
+  };
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.text,
@@ -120,6 +153,11 @@ class ChatMessage {
     this.sender,
     this.attachment,
     this.status,
+    this.scheduled = false,
+    this.edited = false,
+    this.deleted = false,
+    this.reactions = const {},
+    this.event,
   });
 
   /// Shared by sender and recipient. Null only for history saved before
@@ -134,14 +172,91 @@ class ChatMessage {
   /// Null for received messages and for history without delivery tracking.
   final MessageStatus? status;
 
-  ChatMessage withStatus(MessageStatus status) => ChatMessage(
+  /// Whether the user chose [sentAt] in advance.
+  final bool scheduled;
+  final bool edited;
+  final bool deleted;
+
+  /// One emoji for each username that reacted.
+  final Map<String, String> reactions;
+
+  /// Set on entries that only wait to be sent and are never shown.
+  final ChatEvent? event;
+
+  /// Whether this is scheduled for later than now.
+  bool get isWaiting => scheduled && sentAt.isAfter(DateTime.now());
+  bool get isVisible => event == null && !isWaiting;
+
+  /// One line that stands for the message in the inbox.
+  String get summary => deleted ? 'Message deleted' : attachment?.name ?? text;
+
+  ChatMessage withStatus(MessageStatus status) => _copy(status: status);
+
+  /// A scheduled message whose time has come.
+  ChatMessage released() => _copy(scheduled: false);
+
+  ChatMessage withText(String text) => _copy(text: text, edited: true);
+
+  ChatMessage withReaction(String username, String emoji) => _copy(
+    reactions: {
+      for (final entry in reactions.entries)
+        if (entry.key != username) entry.key: entry.value,
+      if (emoji.isNotEmpty) username: emoji,
+    },
+  );
+
+  /// This message once [author] made a change to it. Only its [sender] can
+  /// edit or delete a message; everyone in the conversation can react.
+  ChatMessage after(
+    ChatEvent change, {
+    required String author,
+    required String sender,
+  }) {
+    if (deleted || event != null) return this;
+    return switch (change.kind) {
+      ChatEventKind.react when change.value.length <= 32 => withReaction(
+        author,
+        change.value,
+      ),
+      ChatEventKind.edit
+          when author == sender &&
+              attachment == null &&
+              change.value.trim().isNotEmpty =>
+        withText(change.value),
+      ChatEventKind.delete when author == sender => asDeleted(),
+      _ => this,
+    };
+  }
+
+  ChatMessage asDeleted() => ChatMessage(
     id: id,
-    text: text,
+    text: '',
+    isLocal: isLocal,
+    sentAt: sentAt,
+    sender: sender,
+    status: status,
+    deleted: true,
+  );
+
+  ChatMessage _copy({
+    String? text,
+    MessageStatus? status,
+    bool? scheduled,
+    bool? edited,
+    Map<String, String>? reactions,
+  }) => ChatMessage(
+    id: id,
+    text: text ?? this.text,
     isLocal: isLocal,
     sentAt: sentAt,
     sender: sender,
     attachment: attachment,
-    status: status,
+    status: status ?? this.status,
+    scheduled: scheduled ?? this.scheduled,
+    edited: edited ?? this.edited,
+    deleted: deleted,
+    reactions: reactions ?? this.reactions,
+    event: event,
   );
 }
 

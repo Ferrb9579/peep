@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../models/appearance.dart';
+
 /// Fixed colors. Everything that follows the brightness is in [PeepPalette].
 abstract final class PeepColors {
   static const yellow = Color(0xffffd02f);
@@ -14,9 +16,13 @@ abstract final class PeepColors {
   static const answer = Color(0xff1f8a4c);
 }
 
-/// Colors that follow the current brightness, read through `context.peep`.
+/// The look the user chose for the current brightness, read through
+/// `context.peep`.
 class PeepPalette extends ThemeExtension<PeepPalette> {
-  const PeepPalette({
+  const PeepPalette._({
+    required this.accent,
+    required this.messageSize,
+    required this.backdrop,
     required this.ink,
     required this.muted,
     required this.border,
@@ -31,36 +37,54 @@ class PeepPalette extends ThemeExtension<PeepPalette> {
     required this.danger,
   });
 
-  static const light = PeepPalette(
-    ink: PeepColors.ink,
-    muted: Color(0xff5d606a),
-    border: Color(0xffe3e4e9),
-    surface: Colors.white,
-    well: Color(0xfff1f2f5),
-    selected: Color(0xfffff1b8),
-    bubble: Color(0xffffdd66),
-    onBubble: PeepColors.ink,
-    read: Color(0xff0a56b5),
-    success: Color(0xff1f8a4c),
-    warning: Color(0xff8d5500),
-    danger: Color(0xffc42b2b),
-  );
+  factory PeepPalette.of(
+    Brightness brightness, [
+    Appearance appearance = const Appearance(),
+  ]) {
+    final accent = appearance.accent.color;
+    if (brightness == Brightness.dark) {
+      const surface = Color(0xff16171a);
+      return PeepPalette._(
+        accent: accent,
+        messageSize: appearance.messageSize.points,
+        backdrop: appearance.backdrop,
+        ink: const Color(0xfff2f2f4),
+        muted: const Color(0xffa5a8b2),
+        border: const Color(0xff2d2f36),
+        surface: surface,
+        well: const Color(0xff24262b),
+        selected: Color.lerp(surface, accent, .16)!,
+        bubble: Color.lerp(surface, accent, .26)!,
+        onBubble: Color.lerp(Colors.white, accent, .2)!,
+        read: const Color(0xff86c8ff),
+        success: const Color(0xff57cc8a),
+        warning: const Color(0xfff2b95c),
+        danger: const Color(0xffff8a8a),
+      );
+    }
+    return PeepPalette._(
+      accent: accent,
+      messageSize: appearance.messageSize.points,
+      backdrop: appearance.backdrop,
+      ink: PeepColors.ink,
+      muted: const Color(0xff5d606a),
+      border: const Color(0xffe3e4e9),
+      surface: Colors.white,
+      well: const Color(0xfff1f2f5),
+      selected: Color.lerp(Colors.white, accent, .34)!,
+      bubble: Color.lerp(Colors.white, accent, .72)!,
+      onBubble: PeepColors.ink,
+      read: const Color(0xff0a4a9c),
+      success: const Color(0xff1f8a4c),
+      warning: const Color(0xff8d5500),
+      danger: const Color(0xffc42b2b),
+    );
+  }
 
-  static const dark = PeepPalette(
-    ink: Color(0xfff2f2f4),
-    muted: Color(0xffa5a8b2),
-    border: Color(0xff2d2f36),
-    surface: Color(0xff16171a),
-    well: Color(0xff24262b),
-    selected: Color(0xff372f14),
-    bubble: Color(0xff4b3d0c),
-    onBubble: Color(0xfffff4cf),
-    read: Color(0xff86c8ff),
-    success: Color(0xff57cc8a),
-    warning: Color(0xfff2b95c),
-    danger: Color(0xffff8a8a),
-  );
-
+  /// Fills buttons and highlights. Text on it is always [PeepColors.ink].
+  final Color accent;
+  final double messageSize;
+  final Backdrop backdrop;
   final Color ink;
   final Color muted;
   final Color border;
@@ -87,23 +111,23 @@ class PeepPalette extends ThemeExtension<PeepPalette> {
 extension PeepPaletteContext on BuildContext {
   PeepPalette get peep {
     final theme = Theme.of(this);
-    return theme.extension<PeepPalette>() ??
-        (theme.brightness == Brightness.dark
-            ? PeepPalette.dark
-            : PeepPalette.light);
+    return theme.extension<PeepPalette>() ?? PeepPalette.of(theme.brightness);
   }
 }
 
-ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
+ThemeData buildPeepTheme([
+  Brightness brightness = Brightness.light,
+  Appearance appearance = const Appearance(),
+]) {
   final dark = brightness == Brightness.dark;
-  final colors = dark ? PeepPalette.dark : PeepPalette.light;
+  final colors = PeepPalette.of(brightness, appearance);
   final raised = dark ? const Color(0xff1f2126) : Colors.white;
   final base = ThemeData(
     useMaterial3: true,
     fontFamily: 'Figtree',
     colorScheme:
         ColorScheme.fromSeed(
-          seedColor: PeepColors.yellow,
+          seedColor: colors.accent,
           brightness: brightness,
         ).copyWith(
           primary: colors.ink,
@@ -169,7 +193,7 @@ ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: PeepColors.yellow,
+        backgroundColor: colors.accent,
         foregroundColor: PeepColors.ink,
         disabledBackgroundColor: colors.well,
         disabledForegroundColor: colors.muted,
@@ -202,7 +226,7 @@ ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
     ),
     chipTheme: base.chipTheme.copyWith(
       backgroundColor: colors.well,
-      selectedColor: PeepColors.yellow,
+      selectedColor: colors.accent,
       side: BorderSide.none,
       shape: const StadiumBorder(),
       showCheckmark: false,
@@ -230,13 +254,12 @@ ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
             : colors.muted,
       ),
       trackColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected)
-            ? PeepColors.yellow
-            : colors.well,
+        (states) =>
+            states.contains(WidgetState.selected) ? colors.accent : colors.well,
       ),
     ),
     sliderTheme: base.sliderTheme.copyWith(
-      activeTrackColor: PeepColors.yellow,
+      activeTrackColor: colors.accent,
       inactiveTrackColor: colors.well,
       thumbColor: colors.ink,
       trackHeight: 6,
@@ -244,7 +267,7 @@ ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
       tickMarkShape: SliderTickMarkShape.noTickMark,
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(
-      color: dark ? PeepColors.yellow : colors.ink,
+      color: dark ? colors.accent : colors.ink,
       linearTrackColor: colors.well,
     ),
     popupMenuTheme: PopupMenuThemeData(
@@ -281,7 +304,7 @@ ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: colors.surface,
       surfaceTintColor: Colors.transparent,
-      indicatorColor: PeepColors.yellow,
+      indicatorColor: colors.accent,
       height: 68,
       iconTheme: WidgetStateProperty.resolveWith(
         (states) => IconThemeData(

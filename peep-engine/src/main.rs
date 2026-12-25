@@ -22,6 +22,7 @@ mod keys;
 mod mailbox;
 mod rate_limit;
 mod realtime;
+mod schedule;
 mod sfu;
 mod websocket;
 
@@ -34,10 +35,12 @@ use keys::KeyStore;
 use mailbox::MailboxStore;
 use rate_limit::RateLimiter;
 use realtime::Hub;
+use schedule::ScheduleStore;
 use sfu::SfuServer;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const SCHEDULE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Cheap-to-clone handles shared by every connection.
 #[derive(Clone)]
@@ -49,6 +52,7 @@ pub struct AppState {
     keys: KeyStore,
     limits: Arc<RateLimiter>,
     mailbox: MailboxStore,
+    schedule: ScheduleStore,
     sfu: SfuServer,
     /// Read the client address from X-Forwarded-For. Only safe behind a proxy.
     trust_proxy: bool,
@@ -72,7 +76,8 @@ impl AppState {
             hub,
             keys: KeyStore::new(database.clone()),
             limits: Arc::default(),
-            mailbox: MailboxStore::new(database),
+            mailbox: MailboxStore::new(database.clone()),
+            schedule: ScheduleStore::new(database),
             sfu: SfuServer::new(track_ready_tx)?,
             trust_proxy: std::env::var("PEEP_TRUST_PROXY").as_deref() == Ok("1"),
         })
@@ -94,6 +99,17 @@ async fn main() -> io::Result<()> {
                 if let Err(error) = result {
                     eprintln!("could not purge expired records: {error}");
                 }
+            }
+        }
+    });
+
+    let due = state.clone();
+    tokio::spawn(async move {
+        let mut ticks = interval(SCHEDULE_INTERVAL);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = realtime::deliver_scheduled(&due).await {
+                eprintln!("could not deliver scheduled messages: {error}");
             }
         }
     });

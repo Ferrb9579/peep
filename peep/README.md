@@ -82,7 +82,10 @@ What this does not do:
   fingerprints authenticated by the encrypted chat. That key exchange is classical.
 - Group call audio and video is decrypted and forwarded by the engine's SFU, so
   whoever runs the server could access it.
-- The engine sees who talks to whom, when, and how much.
+- The engine sees who talks to whom, when, and how much. It also knows when a
+  scheduled message is due and that a silent update, such as a reaction, was sent.
+- Deleting a message for everyone asks the other devices to remove it. Someone may
+  have read or copied it first, and a modified client can ignore the request.
 - One device per account: signing in on another device replaces the key, and that
   device cannot read earlier messages.
 - The ML-KEM code is a pure Dart package that has not been independently audited.
@@ -108,8 +111,19 @@ A group from an older version gets a new key when its owner next opens Peep.
   restores your previous reading position.
 - Sent messages show whether they are waiting, sent, delivered or read, and the
   chat shows when the other person is typing.
-- Each message's menu offers **Copy message** and **Quote in reply**. Quotes
-  become plain text in the composer and preserve the existing draft.
+- The clock beside **Send** schedules a text message, up to a year ahead. The
+  engine holds the encrypted message and delivers it on time, even when Peep is
+  closed. The strip above the composer lists what is waiting, to send now or
+  delete. If the contact changes devices, waiting messages can only be read there
+  once you have accepted the new key.
+- Each message's menu offers reactions, **Copy message**, **Quote in reply** and
+  **Delete**, plus **Edit** for your own text. Quotes become plain text in the
+  composer and preserve the existing draft. Long press on touch screens.
+- Long press or right-click a chat to pin or mute it. Muted chats still count
+  unread messages but do not notify.
+- **Settings → Appearance** changes the theme, color, message size and chat
+  background. **Settings** also turns read receipts and the typing indicator off.
+  These choices stay on the device.
 - **Ctrl/Cmd+K** focuses inbox search. **Escape** clears it; **Reset filters**
   recovers from an empty search/unread view. Refresh and attachment actions
   prevent duplicate requests while pending.
@@ -184,7 +198,7 @@ rather than editing codec lists in SDP.
 - `lib/models/call_session.dart`: call outcomes, direction, and duration tracking.
 - `lib/storage/`: secure local message-history storage.
 - `../peep-engine/src/`: HTTP and WebSocket front end, stores for accounts, groups,
-  keys and mailboxes, and the SFU.
+  keys, mailboxes and scheduled messages, and the SFU.
 - `android/app/src/main/kotlin/`: notifications, inline replies, and screen sharing.
 
 Keep native, web, and stub APIs aligned when changing platform-facing features.

@@ -165,6 +165,14 @@ Future<void> showIncomingMessageNotification({
   });
 }
 
+/// Keeps the Android service quiet about these contacts.
+Future<void> muteNotifications(Set<String> contacts) async {
+  if (!Platform.isAndroid) return;
+  await _messageNotificationChannel.invokeMethod<void>('setMutedContacts', {
+    'contacts': contacts.toList(),
+  });
+}
+
 /// Lets the Android service preview this contact's messages while Peep is
 /// closed. Only a [confirmed] key may also encrypt inline replies.
 Future<void> cacheNotificationKey(

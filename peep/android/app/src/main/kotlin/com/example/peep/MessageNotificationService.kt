@@ -60,7 +60,12 @@ class MessageNotificationService : Service() {
         private const val AUTH_TOKEN_KEY = "auth_token"
         private const val USERNAME_KEY = "username"
         private const val SESSION_KEYS_PREFIX = "session_keys:"
+        private const val MUTED_KEY = "muted_contacts"
         private const val MAX_SESSION_KEYS = 8
+
+        fun setMutedContacts(context: Context, contacts: Set<String>) {
+            securePreferences(context).edit().putStringSet(MUTED_KEY, contacts).apply()
+        }
 
         /**
          * Remembers a session key for previews. Only the one marked current,
@@ -205,7 +210,7 @@ class MessageNotificationService : Service() {
                     val event = runCatching { JSONObject(text) }.getOrNull() ?: return
                     if (event.optString("type") != "mailbox-ready") return
                     val sender = event.optString("from").trim()
-                    if (sender.isNotEmpty()) {
+                    if (sender.isNotEmpty() && !isMuted(sender)) {
                         Log.d(LOG_TAG, "Mailbox event received.")
                         refreshMailbox(sender)
                     }
@@ -378,6 +383,9 @@ class MessageNotificationService : Service() {
             notification,
         )
     }
+
+    private fun isMuted(contact: String) =
+        preferences().getStringSet(MUTED_KEY, null).orEmpty().contains(contact)
 
     private fun messageNotificationId(contact: String) =
         FIRST_MESSAGE_NOTIFICATION_ID + (contact.hashCode() and 0x0fff)

@@ -96,6 +96,13 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                 }
+                "setMutedContacts" -> {
+                    MessageNotificationService.setMutedContacts(
+                        this,
+                        call.argument<List<String>>("contacts").orEmpty().toSet(),
+                    )
+                    result.success(null)
+                }
                 "showIncomingMessage" -> {
                     val contact = call.argument<String>("contact")
                     val preview = call.argument<String>("preview")

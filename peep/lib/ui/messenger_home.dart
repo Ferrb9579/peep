@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'interaction_feedback.dart';
 
+import '../models/appearance.dart';
+import '../models/chat_preferences.dart';
 import '../peer.dart';
+import 'appearance_sheet.dart';
+import 'interaction_feedback.dart';
 import 'peep_theme.dart';
 
 /// View model for one direct-conversation row in the unified inbox.
@@ -59,8 +62,10 @@ class MessengerHome extends StatefulWidget {
     required this.onSignOut,
     required this.logs,
     required this.onMediaSettings,
-    this.themeMode = ThemeMode.system,
-    this.onThemeMode,
+    this.appearance = const Appearance(),
+    this.onAppearance,
+    this.preferences = const ChatPreferences(),
+    this.onPreferences,
     this.onChangePassword,
     this.onServerChanged,
     this.detail,
@@ -85,8 +90,10 @@ class MessengerHome extends StatefulWidget {
   final VoidCallback onSignOut;
   final List<String> logs;
   final VoidCallback onMediaSettings;
-  final ThemeMode themeMode;
-  final ValueChanged<ThemeMode>? onThemeMode;
+  final Appearance appearance;
+  final ValueChanged<Appearance>? onAppearance;
+  final ChatPreferences preferences;
+  final ValueChanged<ChatPreferences>? onPreferences;
 
   /// Returns a problem to show in the form, or null once changed.
   final Future<String?> Function(String current, String replacement)?
@@ -232,20 +239,23 @@ class _MessengerHomeState extends State<MessengerHome> {
     ];
     final newContact = _newContact;
     final isNew = widget.chatEntries.isEmpty && widget.groups.isEmpty;
+    final pinned = widget.preferences.pinned;
+    bool entryPinned(ChatListEntry entry) =>
+        pinned.contains(entry.contactUsername);
+    bool groupPinned(GroupSummary group) => pinned.contains(_groupKey(group));
     final rows = [
+      if (entries.any(entryPinned) || groups.any(groupPinned)) ...[
+        _sectionLabel('Pinned'),
+        for (final entry in entries.where(entryPinned)) _entryTile(entry),
+        for (final group in groups.where(groupPinned)) _groupTile(group),
+        if (!entries.every(entryPinned)) _sectionLabel('Chats'),
+      ],
       for (final entry in entries)
-        _ConversationTile.direct(
-          entry: entry,
-          selected: widget.selectedKey == entry.contactUsername,
-          onTap: widget.connecting ? null : () => widget.onOpenChatEntry(entry),
-        ),
-      if (groups.isNotEmpty && entries.isNotEmpty) _sectionLabel('Groups'),
+        if (!entryPinned(entry)) _entryTile(entry),
+      if (entries.isNotEmpty && !groups.every(groupPinned))
+        _sectionLabel('Groups'),
       for (final group in groups)
-        _ConversationTile.group(
-          group: group,
-          selected: widget.selectedKey == group.id,
-          onTap: widget.groupsBusy ? null : () => widget.onOpenGroup(group),
-        ),
+        if (!groupPinned(group)) _groupTile(group),
       if (newContact != null) ...[
         if (entries.isNotEmpty || groups.isNotEmpty)
           _sectionLabel('Someone new'),
@@ -366,6 +376,36 @@ class _MessengerHomeState extends State<MessengerHome> {
     );
   }
 
+  static String _groupKey(GroupSummary group) => 'group:${group.id}';
+
+  Widget _entryTile(ChatListEntry entry) => _ConversationTile.direct(
+    entry: entry,
+    selected: widget.selectedKey == entry.contactUsername,
+    muted: widget.preferences.muted.contains(entry.contactUsername),
+    actions: _chatActions(entry.contactUsername),
+    onTap: widget.connecting ? null : () => widget.onOpenChatEntry(entry),
+  );
+
+  Widget _groupTile(GroupSummary group) => _ConversationTile.group(
+    group: group,
+    selected: widget.selectedKey == group.id,
+    muted: widget.preferences.muted.contains(_groupKey(group)),
+    actions: _chatActions(_groupKey(group)),
+    onTap: widget.groupsBusy ? null : () => widget.onOpenGroup(group),
+  );
+
+  Map<String, VoidCallback> _chatActions(String chat) {
+    final onPreferences = widget.onPreferences;
+    if (onPreferences == null) return const {};
+    final chosen = widget.preferences;
+    return {
+      chosen.pinned.contains(chat) ? 'Unpin' : 'Pin': () =>
+          onPreferences(chosen.copyWith(pinned: toggled(chosen.pinned, chat))),
+      chosen.muted.contains(chat) ? 'Unmute' : 'Mute': () =>
+          onPreferences(chosen.copyWith(muted: toggled(chosen.muted, chat))),
+    };
+  }
+
   Widget _sectionLabel(String label) => Padding(
     padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
     child: Text(
@@ -480,22 +520,16 @@ class _MessengerHomeState extends State<MessengerHome> {
           ],
         ),
       ),
-      if (widget.onThemeMode case final onThemeMode?) ...[
-        _sectionLabel('Appearance'),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: SegmentedButton<ThemeMode>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(value: ThemeMode.system, label: Text('Auto')),
-              ButtonSegment(value: ThemeMode.light, label: Text('Light')),
-              ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
-            ],
-            selected: {widget.themeMode},
-            onSelectionChanged: (modes) => onThemeMode(modes.single),
+      if (widget.onAppearance case final onAppearance?)
+        _SettingsTile(
+          icon: Icons.palette_outlined,
+          title: 'Appearance',
+          onTap: () => showAppearanceSheet(
+            context,
+            appearance: widget.appearance,
+            onChanged: onAppearance,
           ),
         ),
-      ],
       _sectionLabel('Privacy and account'),
       _SettingsTile(
         icon: Icons.lock_outline_rounded,
@@ -511,6 +545,27 @@ class _MessengerHomeState extends State<MessengerHome> {
               'Open a chat and tap the lock to verify a contact.',
         ),
       ),
+      if (widget.onPreferences case final onPreferences?) ...[
+        SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          secondary: const Icon(Icons.done_all_rounded),
+          title: const Text('Read receipts'),
+          subtitle: const Text('Let people see that you read their messages'),
+          value: widget.preferences.readReceipts,
+          onChanged: (value) =>
+              onPreferences(widget.preferences.copyWith(readReceipts: value)),
+        ),
+        SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          secondary: const Icon(Icons.keyboard_outlined),
+          title: const Text('Typing indicator'),
+          subtitle: const Text('Let people see when you are typing'),
+          value: widget.preferences.typingIndicators,
+          onChanged: (value) => onPreferences(
+            widget.preferences.copyWith(typingIndicators: value),
+          ),
+        ),
+      ],
       if (widget.onChangePassword != null)
         _SettingsTile(
           icon: Icons.key_outlined,
@@ -553,8 +608,16 @@ class _MessengerHomeState extends State<MessengerHome> {
   ];
 
   bool get _hasUnread =>
-      widget.chatEntries.any((entry) => entry.unreadCount > 0) ||
-      widget.groups.any((group) => group.unreadCount > 0);
+      widget.chatEntries.any(
+        (entry) =>
+            entry.unreadCount > 0 &&
+            !widget.preferences.muted.contains(entry.contactUsername),
+      ) ||
+      widget.groups.any(
+        (group) =>
+            group.unreadCount > 0 &&
+            !widget.preferences.muted.contains(_groupKey(group)),
+      );
 
   Widget _tabIcon(int index, {required bool selected}) {
     final (outlined, filled, _) = _tabs[index];
@@ -586,7 +649,7 @@ class _MessengerHomeState extends State<MessengerHome> {
                   tooltip: 'New conversation',
                   icon: const Icon(Icons.edit_square),
                   style: IconButton.styleFrom(
-                    backgroundColor: PeepColors.yellow,
+                    backgroundColor: context.peep.accent,
                     foregroundColor: PeepColors.ink,
                     iconSize: 20,
                   ),
@@ -721,8 +784,8 @@ class _MessengerHomeState extends State<MessengerHome> {
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: _tabIndex == index
-                                ? PeepColors.yellow
-                                : PeepColors.yellow.withValues(alpha: 0),
+                                ? context.peep.accent
+                                : context.peep.accent.withValues(alpha: 0),
                             borderRadius: BorderRadius.circular(17),
                           ),
                           child: IconTheme.merge(
@@ -1108,18 +1171,43 @@ class _ConversationTile extends StatelessWidget {
   const _ConversationTile.direct({
     required ChatListEntry this.entry,
     required this.selected,
+    required this.muted,
+    required this.actions,
     required this.onTap,
   }) : group = null;
   const _ConversationTile.group({
     required GroupSummary this.group,
     required this.selected,
+    required this.muted,
+    required this.actions,
     required this.onTap,
   }) : entry = null;
 
   final ChatListEntry? entry;
   final GroupSummary? group;
   final bool selected;
+  final bool muted;
+
+  /// Offered on a long press or right click.
+  final Map<String, VoidCallback> actions;
   final VoidCallback? onTap;
+
+  Future<void> _showActions(BuildContext context, Offset position) async {
+    if (actions.isEmpty) return;
+    final area = Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final action = await showMenu<VoidCallback>(
+      context: context,
+      position: RelativeRect.fromRect(
+        position & const Size(1, 1),
+        Offset.zero & area.size,
+      ),
+      items: [
+        for (final MapEntry(:key, :value) in actions.entries)
+          PopupMenuItem(value: value, child: Text(key)),
+      ],
+    );
+    action?.call();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1142,6 +1230,17 @@ class _ConversationTile extends StatelessWidget {
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
           onTap: onTap,
+          onLongPress: actions.isEmpty
+              ? null
+              : () => _showActions(
+                  context,
+                  (context.findRenderObject()! as RenderBox).localToGlobal(
+                    const Offset(72, 40),
+                  ),
+                ),
+          onSecondaryTapUp: actions.isEmpty
+              ? null
+              : (details) => _showActions(context, details.globalPosition),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
             child: Row(
@@ -1162,6 +1261,13 @@ class _ConversationTile extends StatelessWidget {
                               style: Theme.of(context).textTheme.titleMedium,
                             ),
                           ),
+                          if (muted)
+                            Icon(
+                              Icons.notifications_off_outlined,
+                              size: 16,
+                              color: context.peep.muted,
+                              semanticLabel: 'Muted',
+                            ),
                           if (entry != null) ...[
                             const SizedBox(width: 8),
                             Text(
@@ -1202,16 +1308,20 @@ class _ConversationTile extends StatelessWidget {
                                 minHeight: 20,
                               ),
                               alignment: Alignment.center,
-                              decoration: const BoxDecoration(
-                                color: PeepColors.yellow,
-                                borderRadius: BorderRadius.all(
+                              decoration: BoxDecoration(
+                                color: muted
+                                    ? context.peep.border
+                                    : context.peep.accent,
+                                borderRadius: const BorderRadius.all(
                                   Radius.circular(10),
                                 ),
                               ),
                               child: Text(
                                 unread > 99 ? '99+' : '$unread',
-                                style: const TextStyle(
-                                  color: PeepColors.ink,
+                                style: TextStyle(
+                                  color: muted
+                                      ? context.peep.ink
+                                      : PeepColors.ink,
                                   fontSize: 12,
                                   height: 1.2,
                                   fontWeight: FontWeight.w700,

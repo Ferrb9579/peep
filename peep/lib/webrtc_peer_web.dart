@@ -27,6 +27,8 @@ Future<void> initializePlatformServices() async {
   storage.keys.toList().where(isRetiredKeyRecord).forEach(storage.remove);
 }
 
+Future<void> muteNotifications(Set<String> contacts) async {}
+
 Future<void> cacheNotificationKey(
   String contact,
   DerivedKey key, {

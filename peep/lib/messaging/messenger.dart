@@ -20,6 +20,8 @@ class MessengerCallbacks {
   const MessengerCallbacks({
     required this.onMessage,
     required this.onMessageStatus,
+    required this.onEvent,
+    required this.onWithdrawn,
     required this.persist,
     required this.onNotice,
     required this.onLog,
@@ -28,6 +30,13 @@ class MessengerCallbacks {
 
   final void Function(ChatMessage message) onMessage;
   final void Function(Set<String> ids, MessageStatus status) onMessageStatus;
+
+  /// Someone reacted to, edited or deleted a message. The sender is null in
+  /// direct conversations. Whether they may do so is up to the receiver.
+  final void Function(ChatEvent event, String? sender) onEvent;
+
+  /// A scheduled message will not be sent after all.
+  final void Function(String id) onWithdrawn;
 
   /// Saves everything reported so far. The server only forgets a message
   /// after this completes.
@@ -71,8 +80,11 @@ abstract class Messenger {
       if (id == null) continue;
       if (!message.isLocal) {
         _seen.add(_seenKey(message.sender, id));
-      } else if (message.status == MessageStatus.sending) {
-        _outbox[id] = _Outgoing(message);
+      } else {
+        if (message.isWaiting) _scheduled[id] = message;
+        if (message.status == MessageStatus.sending && !message.deleted) {
+          _outbox[id] = _Outgoing(message);
+        }
       }
     }
   }
@@ -90,6 +102,8 @@ abstract class Messenger {
 
   ReconnectingSocket? _socket;
   final Map<String, _Outgoing> _outbox = {};
+  final Map<String, ChatMessage> _scheduled = {};
+  final Map<String, Completer<bool>> _cancellations = {};
   final Set<String> _seen = {};
   final Map<String, (IncomingAttachmentPayload, DateTime, int?)> _incoming = {};
   Future<void> _sending = Future.value();
@@ -101,6 +115,11 @@ abstract class Messenger {
   Timer? _typingTimer;
   DateTime? _typingSentAt;
   String? _typingUser;
+
+  /// Whether the contact may learn that messages were read, and when the user
+  /// is typing.
+  bool readReceipts = true;
+  bool typingIndicators = true;
 
   bool get socketOpen => _socket?.isOpen ?? false;
   bool get closed => _closed;
@@ -123,6 +142,7 @@ abstract class Messenger {
     _Route route, {
     required bool silent,
     String? reference,
+    DateTime? deliverAt,
   });
 
   @protected
@@ -184,15 +204,69 @@ abstract class Messenger {
     _socket?.dispose();
   }
 
-  void sendText(String text) => _enqueue(
-    ChatMessage(
+  /// Sends a message now, or lets the server deliver it [at] a later time.
+  void sendText(String text, {DateTime? at}) {
+    final message = ChatMessage(
       id: _newId(),
       text: text,
       isLocal: true,
+      sentAt: at ?? DateTime.now(),
+      status: MessageStatus.sending,
+      scheduled: at != null,
+    );
+    if (message.isWaiting) _scheduled[message.id!] = message;
+    _enqueue(message);
+  }
+
+  /// Tells the others about a reaction, an edit or a deletion.
+  void sendEvent(ChatEvent event) => _enqueue(
+    ChatMessage(
+      id: _newId(),
+      text: '',
+      isLocal: true,
       sentAt: DateTime.now(),
       status: MessageStatus.sending,
+      event: event,
     ),
   );
+
+  /// Withdraws a scheduled message. Returns false if it was already sent.
+  Future<bool> cancelScheduled(ChatMessage message) {
+    final id = message.id!;
+    // Wait for our turn, so that an upload in progress cannot follow this.
+    final result = _sending.then((_) async {
+      if (!socketOpen) {
+        throw StateError('Connect to change a scheduled message.');
+      }
+      final queued = _outbox.remove(id);
+      final cancellation = _cancellations[id] = Completer<bool>();
+      _socket?.send({'type': 'unschedule', 'ref': id});
+      try {
+        final removed = await cancellation.future.timeout(
+          const Duration(seconds: 8),
+        );
+        // It may also never have reached the server.
+        if (!removed && !message.isWaiting) return false;
+        _scheduled.remove(id);
+        return true;
+      } on TimeoutException {
+        if (queued != null) _outbox[id] = queued..route = null;
+        throw StateError('The server did not answer. Please try again.');
+      } finally {
+        _cancellations.remove(id);
+      }
+    });
+    _sending = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Encrypts waiting messages again, for a contact with a new key.
+  @protected
+  void renewScheduled() {
+    for (final MapEntry(key: id, value: message) in _scheduled.entries) {
+      if (message.isWaiting) _outbox[id] = _Outgoing(message);
+    }
+  }
 
   void sendAttachment(AttachmentData attachment) {
     validateAttachmentMetadata(
@@ -221,6 +295,7 @@ abstract class Messenger {
 
   /// Tells the other side that the user is typing, at most every 3 seconds.
   void notifyTyping() {
+    if (!typingIndicators) return;
     final now = DateTime.now();
     final last = _typingSentAt;
     if (last != null && now.difference(last) < const Duration(seconds: 3)) {
@@ -248,9 +323,11 @@ abstract class Messenger {
       for (final entry in _outbox.values.toList()) {
         if (_closed || !canTransmit) return;
         if (entry.route != null || !_outbox.containsValue(entry)) continue;
-        final route = channelOpen && !entry.skipChannel
+        final route =
+            channelOpen && !entry.skipChannel && !entry.message.isWaiting
             ? _Route.channel
             : _Route.mailbox;
+        if (route == _Route.mailbox && !socketOpen) continue;
         entry.route = route;
         try {
           await _transmit(entry.message, route);
@@ -292,6 +369,15 @@ abstract class Messenger {
   Future<void> _transmit(ChatMessage message, _Route route) async {
     final id = message.id!;
     final sentAt = message.sentAt.toUtc().toIso8601String();
+    if (message.event case final event?) {
+      await _deliver(
+        {...event.toJson(), 'id': id},
+        route,
+        silent: true,
+        reference: id,
+      );
+      return;
+    }
     final attachment = message.attachment;
     if (attachment == null) {
       await _deliver(
@@ -299,6 +385,7 @@ abstract class Messenger {
         route,
         silent: false,
         reference: id,
+        deliverAt: message.isWaiting ? message.sentAt : null,
       );
       return;
     }
@@ -384,6 +471,23 @@ abstract class Messenger {
     _socket?.send({'type': 'stored-ack', 'upTo': upTo});
   }
 
+  /// Handles server messages common to direct and group conversations.
+  void _handleControl(Map<String, dynamic> frame) {
+    final reference = frame['ref'];
+    if (reference is! String) return;
+    switch (frame['type']) {
+      case 'store-ack':
+        settle([reference], MessageStatus.sent);
+      case 'unscheduled':
+        _cancellations.remove(reference)?.complete(frame['removed'] == true);
+      case 'schedule-rejected':
+        _outbox.remove(reference);
+        _scheduled.remove(reference);
+        callbacks.onWithdrawn(reference);
+        callbacks.onNotice('Not scheduled: ${frame['error']}.');
+    }
+  }
+
   /// Handles payloads common to direct and group conversations.
   @protected
   void handleContent(
@@ -408,6 +512,11 @@ abstract class Messenger {
             ),
           );
         }
+        onReceived(id);
+      case 'react' || 'edit' || 'delete':
+        final event = ChatEvent.tryParse(payload);
+        if (event == null || event.value.length > 100000) return;
+        if (_seen.add(key)) callbacks.onEvent(event, sender);
         onReceived(id);
       case 'attachment-start' when !_seen.contains(key):
         final storedAt = stored?['storedAt'];
@@ -477,6 +586,9 @@ abstract class Messenger {
     _typingUser = username;
     callbacks.onChanged();
   }
+
+  static int? _unixSeconds(DateTime? time) =>
+      time == null ? null : (time.millisecondsSinceEpoch / 1000).ceil();
 
   static DateTime _sentAt(Object? value) {
     final now = DateTime.now();
@@ -572,6 +684,7 @@ class DirectMessenger extends Messenger {
   /// Trusts the contact's new key and fetches what was held back meanwhile.
   Future<void> acceptNewKey() async {
     _trust = await vault.acceptReplacement(contact);
+    renewScheduled();
     await _startSession();
     reconnect();
   }
@@ -672,6 +785,7 @@ class DirectMessenger extends Messenger {
     _Route route, {
     required bool silent,
     String? reference,
+    DateTime? deliverAt,
   }) async {
     final envelope = await _session?.encrypt(payload);
     if (envelope == null) throw const _TransportClosed();
@@ -681,7 +795,8 @@ class DirectMessenger extends Messenger {
     } else {
       final sent =
           _socket?.send({
-            'type': 'store',
+            'type': deliverAt == null ? 'store' : 'schedule',
+            'deliverAt': ?Messenger._unixSeconds(deliverAt),
             'payload': envelope,
             if (silent) 'silent': true,
             'ref': ?reference,
@@ -712,7 +827,12 @@ class DirectMessenger extends Messenger {
     if (closed || !canTransmit || _unconfirmed.isEmpty) return;
     final ids = _unconfirmed.toList();
     _unconfirmed.clear();
-    unawaited(_sendReceipt(ids, MessageStatus.read));
+    unawaited(
+      _sendReceipt(
+        ids,
+        readReceipts ? MessageStatus.read : MessageStatus.delivered,
+      ),
+    );
   }
 
   Future<void> _sendReceipt(List<String> ids, MessageStatus status) async {
@@ -723,7 +843,7 @@ class DirectMessenger extends Messenger {
         silent: true,
       );
     } catch (_) {
-      if (status == MessageStatus.read) _unconfirmed.addAll(ids);
+      if (_visible) _unconfirmed.addAll(ids);
     }
   }
 
@@ -743,8 +863,8 @@ class DirectMessenger extends Messenger {
         _contactPresent = false;
         await transport.onContactLeft();
         callbacks.onChanged();
-      case 'store-ack' when frame['ref'] is String:
-        settle([frame['ref'] as String], MessageStatus.sent);
+      case 'store-ack' || 'unscheduled' || 'schedule-rejected':
+        _handleControl(frame);
       case 'stored' when payload is Map<String, dynamic>:
         final opened = await _decrypt(payload, stored: frame);
         if (opened != null) _handlePayload(opened, stored: frame);
@@ -873,10 +993,12 @@ class GroupMessenger extends Messenger {
     _Route route, {
     required bool silent,
     String? reference,
+    DateTime? deliverAt,
   }) async {
     final sent =
         _socket?.send({
-          'type': 'group-e2ee',
+          'type': deliverAt == null ? 'group-e2ee' : 'schedule',
+          'deliverAt': ?Messenger._unixSeconds(deliverAt),
           'payload': await _encrypt(payload),
           if (silent) 'silent': true,
           'ref': ?reference,
@@ -888,8 +1010,8 @@ class GroupMessenger extends Messenger {
   @override
   Future<void> handleFrame(Map<String, dynamic> frame) async {
     switch (frame['type']) {
-      case 'store-ack' when frame['ref'] is String:
-        settle([frame['ref'] as String], MessageStatus.sent);
+      case 'store-ack' || 'unscheduled' || 'schedule-rejected':
+        _handleControl(frame);
       case 'conference-refresh':
         onConferenceRefresh();
       case 'group-e2ee' || 'group-stored'

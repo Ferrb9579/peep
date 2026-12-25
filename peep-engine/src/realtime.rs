@@ -24,9 +24,10 @@ use tokio::{
 use crate::{
     AppState,
     auth::normalize_username,
-    db::{invalid, not_found},
+    db::{invalid, not_found, unix_seconds},
     http::{Request, Response},
     mailbox::direct_room,
+    schedule::Target,
     websocket::{Incoming, MessageReader, Outgoing, accept_key, write_message},
 };
 
@@ -292,8 +293,52 @@ async fn handle_message(
             None => Ok(()),
         },
         (Channel::Group { id }, "group-e2ee") if message["payload"].is_object() => {
-            relay_group(state, connection, id, &message, silent).await?;
+            let payload = &message["payload"];
+            if message["transient"] == true {
+                let frame = json!({"type": "group-e2ee", "from": username, "payload": payload});
+                let rooms = state.hub.rooms.lock().await;
+                broadcast(&rooms, &connection.room, username, &frame.to_string());
+                return Ok(());
+            }
+            store_group(state, username, id, payload, silent).await?;
             confirm(tx, &message);
+            Ok(())
+        }
+        (Channel::Direct { .. } | Channel::Group { .. }, "schedule")
+            if message["payload"].is_object() =>
+        {
+            let target = match &connection.channel {
+                Channel::Group { id } => Target::Group(id.clone()),
+                Channel::Direct { contact } => Target::Direct(contact.clone()),
+                Channel::Notify => return Ok(()),
+            };
+            let reference = message["ref"].as_str().unwrap_or_default();
+            let deliver_at = message["deliverAt"].as_i64().unwrap_or_default();
+            match state.schedule.add(
+                username,
+                reference,
+                &target,
+                &message["payload"],
+                deliver_at,
+            ) {
+                Ok(()) => confirm(tx, &message),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    let event = json!({
+                        "type": "schedule-rejected",
+                        "ref": reference,
+                        "error": error.to_string(),
+                    });
+                    let _ = tx.send(Outgoing::Text(event.to_string()));
+                }
+                Err(error) => return Err(error),
+            }
+            Ok(())
+        }
+        (Channel::Direct { .. } | Channel::Group { .. }, "unschedule") => {
+            let reference = message["ref"].as_str().unwrap_or_default();
+            let removed = state.schedule.remove(username, reference)?;
+            let event = json!({"type": "unscheduled", "ref": reference, "removed": removed});
+            let _ = tx.send(Outgoing::Text(event.to_string()));
             Ok(())
         }
         // Browsers cannot see protocol pings, so clients also check for
@@ -327,38 +372,26 @@ fn confirm(tx: &PeerSender, message: &Value) {
 }
 
 /// Stores a copy for every other member until they acknowledge it, handing it
-/// over at once to those who are present. Transient payloads (typing
-/// indicators) are only relayed.
-async fn relay_group(
+/// over at once to those who are present.
+async fn store_group(
     state: &AppState,
-    connection: &Connection,
+    sender: &str,
     group_id: &str,
-    message: &Value,
+    payload: &Value,
     silent: bool,
 ) -> io::Result<()> {
-    let sender = &connection.username;
-    let payload = &message["payload"];
+    let room = group_room(group_id);
     let absent = {
         // Keep the lock while storing so nobody can join between the two steps
         // and receive the message twice or out of order.
         let rooms = state.hub.rooms.lock().await;
-        if message["transient"] == true {
-            let frame = json!({"type": "group-e2ee", "from": sender, "payload": payload});
-            broadcast(
-                &rooms,
-                &connection.room,
-                &connection.peer,
-                &frame.to_string(),
-            );
-            return Ok(());
-        }
         let mut recipients = state.groups.members(group_id)?;
         recipients.retain(|member| member != sender);
         let frame = state
             .mailbox
             .store_group(group_id, sender, payload, silent, &recipients)?;
-        broadcast(&rooms, &connection.room, &connection.peer, &frame);
-        let present = rooms.get(&connection.room);
+        broadcast(&rooms, &room, sender, &frame);
+        let present = rooms.get(&room);
         recipients.retain(|member| !present.is_some_and(|peers| peers.contains_key(member)));
         recipients
     };
@@ -367,6 +400,20 @@ async fn relay_group(
         for member in absent {
             state.hub.notify(&member, &event).await;
         }
+    }
+    Ok(())
+}
+
+/// Moves everything that is due into the mailbox. A crash in between delivers
+/// a message twice, which recipients recognize by its identifier.
+pub async fn deliver_scheduled(state: &AppState) -> io::Result<()> {
+    for message in state.schedule.due(unix_seconds())? {
+        let (sender, payload) = (&message.sender, &message.payload);
+        match &message.target {
+            Target::Direct(contact) => store_direct(state, sender, contact, payload, false).await?,
+            Target::Group(id) => store_group(state, sender, id, payload, false).await?,
+        }
+        state.schedule.remove(sender, &message.reference)?;
     }
     Ok(())
 }
@@ -623,5 +670,51 @@ mod tests {
             state.groups.list_for_user("bob").unwrap()[0].unread_count,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_messages_are_delivered_when_due_unless_cancelled() {
+        let (address, state) = server().await;
+        let alice = register(&state, "alice");
+        let bob = register(&state, "bob");
+        let (_, mut sender) = Client::open(address, &format!("token={alice}&contact=bob")).await;
+        let now = unix_seconds();
+        for (reference, deliver_at) in [("due", now), ("later", now + 600), ("gone", now)] {
+            sender
+                .send(json!({
+                    "type": "schedule",
+                    "ref": reference,
+                    "deliverAt": deliver_at,
+                    "payload": {"n": reference},
+                }))
+                .await;
+            assert_eq!(sender.receive("store-ack").await["ref"], reference);
+        }
+        for removed in [true, false] {
+            sender
+                .send(json!({"type": "unschedule", "ref": "gone"}))
+                .await;
+            assert_eq!(sender.receive("unscheduled").await["removed"], removed);
+        }
+        sender
+            .send(json!({
+                "type": "schedule",
+                "ref": "never",
+                "deliverAt": i64::MAX,
+                "payload": {},
+            }))
+            .await;
+        assert_eq!(sender.receive("schedule-rejected").await["ref"], "never");
+
+        let (_, mut watcher) = Client::open(address, &format!("token={bob}&watch=1")).await;
+        watcher.receive("welcome").await;
+        assert!(state.mailbox.list_for_peer("bob").unwrap().is_empty());
+        deliver_scheduled(&state).await.unwrap();
+        deliver_scheduled(&state).await.unwrap();
+        assert_eq!(watcher.receive("mailbox-ready").await["from"], "alice");
+        let pending = state.mailbox.pending("dm:alice:bob", "bob").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("due"));
+        assert_eq!(state.schedule.due(now + 600).unwrap().len(), 1);
     }
 }

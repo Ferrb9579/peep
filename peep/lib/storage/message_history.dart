@@ -50,16 +50,31 @@ class MessageHistory {
       if (parts[1] != self && parts[2] != self) continue;
       final messages = await _read(storageKey);
       if (messages.isEmpty) continue;
-      final last = messages.last;
+      final now = DateTime.now();
+      bool waiting(Map<String, dynamic> message) =>
+          message['scheduled'] == true && _date(message['sentAt']).isAfter(now);
+      final shown = messages
+          .where((message) => message['event'] == null)
+          .toList(growable: false);
+      if (shown.isEmpty) continue;
+      final last = shown.lastWhere(
+        (message) => !waiting(message),
+        orElse: () => shown.first,
+      );
       final attachment = last['attachment'];
+      final date = _date(last['sentAt']);
       conversations.add(
         StoredConversation(
           conversationKey: key,
           contactUsername: parts[1] == self ? parts[2] : parts[1],
-          lastText: attachment is Map && attachment['name'] is String
+          lastText: waiting(last)
+              ? 'Scheduled message'
+              : last['deleted'] == true
+              ? 'Message deleted'
+              : attachment is Map && attachment['name'] is String
               ? attachment['name'] as String
               : last['text'] as String? ?? '',
-          updatedAt: _date(last['sentAt']),
+          updatedAt: date.isAfter(now) ? now : date,
         ),
       );
     }
@@ -107,6 +122,11 @@ class MessageHistory {
     'sentAt': message.sentAt.toIso8601String(),
     'sender': ?message.sender,
     'status': ?message.status?.name,
+    if (message.scheduled) 'scheduled': true,
+    if (message.edited) 'edited': true,
+    if (message.deleted) 'deleted': true,
+    if (message.reactions.isNotEmpty) 'reactions': message.reactions,
+    'event': ?message.event?.toJson(),
     if (message.attachment case final attachment?)
       'attachment': {
         'name': attachment.name,
@@ -123,6 +143,17 @@ class MessageHistory {
     sentAt: _date(json['sentAt']),
     sender: json['sender'] as String?,
     status: MessageStatus.values.asNameMap()[json['status']],
+    scheduled: json['scheduled'] == true,
+    edited: json['edited'] == true,
+    deleted: json['deleted'] == true,
+    reactions: switch (json['reactions']) {
+      final Map<String, dynamic> reactions => {
+        for (final MapEntry(:key, :value) in reactions.entries)
+          if (value is String) key: value,
+      },
+      _ => const {},
+    },
+    event: ChatEvent.tryParse(json['event']),
     attachment: switch (json['attachment']) {
       {
         'name': final String name,

@@ -8,6 +8,7 @@ import '../messaging/group_keys.dart';
 import '../messaging/inbox_watcher.dart';
 import '../messaging/messenger.dart';
 import '../models/call_session.dart';
+import '../models/chat_preferences.dart';
 import '../models/conversation_id.dart';
 import '../peer.dart';
 import '../services/peep_api.dart';
@@ -37,6 +38,19 @@ class OpenConversation {
   final GroupSummary? group;
   final List<ChatMessage> messages;
   bool get isGroup => group != null;
+
+  /// What the conversation shows now, without messages that wait to be sent
+  /// at a later time.
+  List<ChatMessage> get shown => [
+    for (final message in messages)
+      if (message.isVisible) message,
+  ];
+
+  /// Messages the server will deliver later, soonest first.
+  List<ChatMessage> get scheduled => [
+    for (final message in messages)
+      if (message.isWaiting) message,
+  ]..sort((a, b) => a.sentAt.compareTo(b.sentAt));
 }
 
 /// Owns the signed-in session, the open conversation and calls. Screens only
@@ -65,6 +79,7 @@ class PeepController extends ChangeNotifier {
   final MessageHistory _history;
   final _mediaSettingsStore = MediaSettingsStore();
   final _notices = StreamController<String>.broadcast();
+  final _returnedDrafts = StreamController<String>.broadcast();
   late final PeerClient _peer;
   late final GroupClient _group;
 
@@ -83,11 +98,13 @@ class PeepController extends ChangeNotifier {
   bool _disposed = false;
   Timer? _saveTimer;
   Timer? _outgoingCallTimer;
+  Timer? _scheduleTimer;
 
   AuthSession? session;
   OpenConversation? conversation;
   PeerStatus status = PeerStatus.idle;
   MediaSettings mediaSettings = MediaSettings.defaults;
+  ChatPreferences chatPreferences = const ChatPreferences();
   bool groupsBusy = false;
   bool opening = false;
   bool showCallSummary = false;
@@ -100,6 +117,9 @@ class PeepController extends ChangeNotifier {
 
   /// Short messages worth interrupting the user for.
   Stream<String> get notices => _notices.stream;
+
+  /// Texts the server refused, so that they are not lost.
+  Stream<String> get returnedDrafts => _returnedDrafts.stream;
 
   Messenger? get _messenger =>
       conversation?.isGroup == true ? _groupMessenger : _directMessenger;
@@ -164,9 +184,14 @@ class PeepController extends ChangeNotifier {
   Future<void> _begin(Uri server, AuthSession opened) async {
     final vault = _vault = KeyVault(opened.username);
     session = opened;
+    chatPreferences = const ChatPreferences();
     _useServer(server, opened);
     log('Signed in.');
     try {
+      final chosen = await _preferences.loadChatPreferences(opened.username);
+      if (!identical(_vault, vault)) return;
+      chatPreferences = chosen;
+      _applyMutes();
       final stored = await _history.listDirect(opened.username);
       if (!identical(_vault, vault)) return;
       _recent
@@ -210,6 +235,31 @@ class PeepController extends ChangeNotifier {
     await _saveSession(server, current);
   }
 
+  Future<void> setChatPreferences(ChatPreferences preferences) async {
+    chatPreferences = preferences;
+    _applyMutes();
+    _applyPrivacy();
+    _changed();
+    try {
+      await _preferences.saveChatPreferences(session!.username, preferences);
+    } catch (error) {
+      log('Could not save your choice: $error');
+      _notice('Your choice will be forgotten when Peep closes.');
+    }
+  }
+
+  void _applyMutes() => unawaited(
+    muteNotifications(
+      chatPreferences.muted,
+    ).onError((error, _) => log('Could not mute notifications: $error')),
+  );
+
+  void _applyPrivacy() {
+    _messenger
+      ?..readReceipts = chatPreferences.readReceipts
+      ..typingIndicators = chatPreferences.typingIndicators;
+  }
+
   Future<void> changePassword(String current, String replacement) =>
       _api!.changePassword(current: current, replacement: replacement);
 
@@ -223,6 +273,7 @@ class PeepController extends ChangeNotifier {
     _identityPublished = false;
     _sharedGroups.clear();
     session = null;
+    chatPreferences = const ChatPreferences();
     groups = const [];
     _recent.clear();
     _mailbox = const [];
@@ -484,6 +535,8 @@ class PeepController extends ChangeNotifier {
     conversation = opened;
     _directMessenger = direct;
     _groupMessenger = group;
+    _applyPrivacy();
+    _releaseScheduled();
     _changed();
   }
 
@@ -497,6 +550,7 @@ class PeepController extends ChangeNotifier {
     final closing = conversation;
     _outgoingCallTimer?.cancel();
     _outgoingCallTimer = null;
+    _scheduleTimer?.cancel();
     // Close the clients while callbacks can still save what arrives.
     await _peer.disconnect();
     await _group.disconnect();
@@ -514,9 +568,13 @@ class PeepController extends ChangeNotifier {
       MessengerCallbacks(
         onMessage: (message) {
           target.messages.add(message);
-          _remember(target, message);
+          if (message.isWaiting) _releaseScheduled();
+          _remember(target);
           _scheduleSave(target);
-          if (!message.isLocal && !_foreground && !target.isGroup) {
+          if (!message.isLocal &&
+              !_foreground &&
+              !target.isGroup &&
+              !chatPreferences.muted.contains(target.title)) {
             unawaited(
               showIncomingMessageNotification(
                 contact: target.title,
@@ -526,7 +584,23 @@ class PeepController extends ChangeNotifier {
           }
           _changed();
         },
+        onEvent: (event, sender) {
+          _applyEvent(target, event, sender ?? target.title);
+          _scheduleSave(target);
+          _changed();
+        },
+        onWithdrawn: (id) {
+          final message = target.messages
+              .where((message) => message.id == id)
+              .firstOrNull;
+          if (message == null) return;
+          _withdraw(target, message);
+          _returnedDrafts.add(message.text);
+        },
         onMessageStatus: (ids, status) {
+          target.messages.removeWhere(
+            (message) => message.event != null && ids.contains(message.id),
+          );
           for (var i = 0; i < target.messages.length; i++) {
             final message = target.messages[i];
             if (message.isLocal &&
@@ -544,14 +618,126 @@ class PeepController extends ChangeNotifier {
         onChanged: _changed,
       );
 
-  void _remember(OpenConversation target, ChatMessage message) {
+  void _remember(OpenConversation target) {
     if (target.isGroup) return;
+    final last = target.messages.where((m) => m.isVisible).lastOrNull;
+    final waiting = last == null && target.scheduled.isNotEmpty;
+    if (last == null && !waiting) {
+      _recent.remove(target.title);
+      return;
+    }
     _recent[target.title] = StoredConversation(
       conversationKey: target.key,
       contactUsername: target.title,
-      lastText: message.attachment?.name ?? message.text,
-      updatedAt: message.sentAt,
+      lastText: last?.summary ?? 'Scheduled message',
+      updatedAt: last?.sentAt ?? DateTime.now(),
     );
+  }
+
+  void _applyEvent(OpenConversation target, ChatEvent event, String author) {
+    final index = target.messages.indexWhere((m) => m.id == event.target);
+    if (index < 0) return;
+    final message = target.messages[index];
+    target.messages[index] = message.after(
+      event,
+      author: author,
+      sender: message.isLocal
+          ? session!.username
+          : message.sender ?? target.title,
+    );
+    _remember(target);
+  }
+
+  void _changeMessage(ChatEvent event) {
+    final target = conversation;
+    if (target == null) return;
+    _applyEvent(target, event, session!.username);
+    _messenger?.sendEvent(event);
+  }
+
+  /// Adds or replaces the user's reaction, or takes back the same one.
+  void react(ChatMessage message, String emoji) => _changeMessage(
+    ChatEvent(
+      ChatEventKind.react,
+      target: message.id!,
+      value: message.reactions[session!.username] == emoji ? '' : emoji,
+    ),
+  );
+
+  void editMessage(ChatMessage message, String text) => _changeMessage(
+    ChatEvent(ChatEventKind.edit, target: message.id!, value: text),
+  );
+
+  void deleteMessage(ChatMessage message, {required bool forEveryone}) {
+    if (forEveryone) {
+      _changeMessage(ChatEvent(ChatEventKind.delete, target: message.id!));
+    } else if (conversation case final target?) {
+      _withdraw(target, message);
+    }
+  }
+
+  void _withdraw(OpenConversation target, ChatMessage message) {
+    target.messages.removeWhere(
+      (known) =>
+          identical(known, message) ||
+          known.id != null && known.id == message.id,
+    );
+    _remember(target);
+    _scheduleSave(target);
+    _changed();
+  }
+
+  /// Moves messages whose time has come to their place in the conversation,
+  /// and wakes up again for the next one.
+  void _releaseScheduled() {
+    _scheduleTimer?.cancel();
+    final target = conversation;
+    if (target == null) return;
+    final due = [
+      for (final message in target.messages)
+        if (message.scheduled && !message.isWaiting) message,
+    ];
+    for (final message in due) {
+      target.messages.remove(message);
+      final before = target.messages.lastIndexWhere(
+        (m) => m.isVisible && !m.sentAt.isAfter(message.sentAt),
+      );
+      target.messages.insert(before + 1, message.released());
+    }
+    if (due.isNotEmpty) {
+      _remember(target);
+      _scheduleSave(target);
+      _changed();
+    }
+    final next = target.scheduled.firstOrNull;
+    if (next == null) return;
+    // Browsers cannot wait longer than 24 days at once.
+    const longest = Duration(hours: 1);
+    final wait = next.sentAt.difference(DateTime.now());
+    _scheduleTimer = Timer(
+      wait > longest ? longest : wait + const Duration(milliseconds: 20),
+      _releaseScheduled,
+    );
+  }
+
+  void scheduleText(String text, DateTime at) =>
+      _messenger?.sendText(text, at: at);
+
+  /// Withdraws a scheduled message, and sends it right away if asked to.
+  Future<void> cancelScheduled(ChatMessage message, {bool send = false}) async {
+    final target = conversation;
+    final messenger = _messenger;
+    if (target == null || messenger == null) return;
+    try {
+      if (await messenger.cancelScheduled(message)) {
+        _withdraw(target, message);
+        if (send) messenger.sendText(message.text);
+      } else {
+        _notice('That message was already sent.');
+      }
+    } catch (error) {
+      _notice(readableError(error));
+    }
   }
 
   void _scheduleSave(OpenConversation target) {
@@ -813,7 +999,9 @@ class PeepController extends ChangeNotifier {
     _inbox?.dispose();
     unawaited(_peer.disconnect());
     unawaited(_group.disconnect());
+    _scheduleTimer?.cancel();
     unawaited(_notices.close());
+    unawaited(_returnedDrafts.close());
     super.dispose();
   }
 }

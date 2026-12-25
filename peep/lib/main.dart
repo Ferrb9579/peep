@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 
 import 'app/app_preferences.dart';
 import 'app/peep_controller.dart';
+import 'models/appearance.dart';
+import 'models/chat_preferences.dart';
 import 'models/conversation_drafts.dart';
 import 'peer.dart';
 import 'ui/account_screen.dart';
@@ -13,6 +15,7 @@ import 'ui/conversation_screen.dart';
 import 'ui/media_settings_sheet.dart';
 import 'ui/messenger_home.dart';
 import 'ui/peep_theme.dart';
+import 'ui/schedule_sheet.dart';
 import 'ui/security_sheet.dart';
 
 Future<void> main() async {
@@ -30,31 +33,31 @@ class MainApp extends StatefulWidget {
 
 class _MainAppState extends State<MainApp> {
   final _preferences = AppPreferences();
-  ThemeMode _themeMode = ThemeMode.system;
+  Appearance _appearance = const Appearance();
 
   @override
   void initState() {
     super.initState();
     unawaited(
-      _preferences.loadThemeMode().then((mode) {
-        if (mounted) setState(() => _themeMode = mode);
+      _preferences.loadAppearance().then((appearance) {
+        if (mounted) setState(() => _appearance = appearance);
       }, onError: (_) {}),
     );
   }
 
-  void _setThemeMode(ThemeMode mode) {
-    setState(() => _themeMode = mode);
-    unawaited(_preferences.saveThemeMode(mode).onError((_, _) {}));
+  void _setAppearance(Appearance appearance) {
+    setState(() => _appearance = appearance);
+    unawaited(_preferences.saveAppearance(appearance).onError((_, _) {}));
   }
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Peep',
     debugShowCheckedModeBanner: false,
-    theme: buildPeepTheme(),
-    darkTheme: buildPeepTheme(Brightness.dark),
-    themeMode: _themeMode,
-    home: PeepShell(themeMode: _themeMode, onThemeMode: _setThemeMode),
+    theme: buildPeepTheme(Brightness.light, _appearance),
+    darkTheme: buildPeepTheme(Brightness.dark, _appearance),
+    themeMode: _appearance.themeMode,
+    home: PeepShell(appearance: _appearance, onAppearance: _setAppearance),
   );
 }
 
@@ -62,12 +65,12 @@ class _MainAppState extends State<MainApp> {
 class PeepShell extends StatefulWidget {
   const PeepShell({
     super.key,
-    required this.themeMode,
-    required this.onThemeMode,
+    required this.appearance,
+    required this.onAppearance,
   });
 
-  final ThemeMode themeMode;
-  final ValueChanged<ThemeMode> onThemeMode;
+  final Appearance appearance;
+  final ValueChanged<Appearance> onAppearance;
 
   @override
   State<PeepShell> createState() => _PeepShellState();
@@ -108,6 +111,9 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     _message.addListener(_draftChanged);
     _subscriptions = [
       _controller.notices.listen(_showNotice),
+      _controller.returnedDrafts.listen((text) {
+        if (_message.text.isEmpty) _message.text = text;
+      }),
       messageNotificationTaps.listen(_openFromNotification),
     ];
     unawaited(_start());
@@ -221,6 +227,26 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     _controller.sendText(text);
     _message.clear();
   }
+
+  Future<void> _schedule() async {
+    final target = _controller.conversation;
+    final at = await pickScheduleTime(context);
+    final text = _message.text.trim();
+    if (!mounted || at == null || text.isEmpty) return;
+    if (_controller.conversation != target) return;
+    _controller.scheduleText(text, at);
+    _message.clear();
+    _showNotice('Scheduled for ${describeMoment(context, at)}');
+  }
+
+  void _showScheduled() => unawaited(
+    showScheduledMessages(
+      context,
+      changes: _controller,
+      messages: () => _controller.conversation?.scheduled ?? const [],
+      onCancel: _controller.cancelScheduled,
+    ),
+  );
 
   Future<void> _attach() async {
     if (_attachmentBusy) return;
@@ -353,8 +379,11 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     onSignOut: () => unawaited(_controller.signOut()),
     logs: _controller.logs,
     onMediaSettings: _showMediaSettings,
-    themeMode: widget.themeMode,
-    onThemeMode: widget.onThemeMode,
+    appearance: widget.appearance,
+    onAppearance: widget.onAppearance,
+    preferences: _controller.chatPreferences,
+    onPreferences: (preferences) =>
+        unawaited(_controller.setChatPreferences(preferences)),
     onChangePassword: (current, replacement) async {
       try {
         await _controller.changePassword(current, replacement);
@@ -397,10 +426,31 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     );
   }
 
+  void _togglePinned(String chat) {
+    final chosen = _controller.chatPreferences;
+    unawaited(
+      _controller.setChatPreferences(
+        chosen.copyWith(pinned: toggled(chosen.pinned, chat)),
+      ),
+    );
+  }
+
+  void _toggleMuted(String chat) {
+    final chosen = _controller.chatPreferences;
+    unawaited(
+      _controller.setChatPreferences(
+        chosen.copyWith(muted: toggled(chosen.muted, chat)),
+      ),
+    );
+  }
+
   Widget _chat(bool wide) {
     final conversation = _controller.conversation!;
     final trust = _controller.contactTrust;
     final keyChanged = trust?.changed ?? false;
+    final chatKey = conversation.isGroup
+        ? conversation.key
+        : conversation.title;
     final (statusLabel, statusColor) = _status(conversation);
     return PopScope(
       canPop: false,
@@ -421,6 +471,10 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
             besideList: wide,
             group: conversation.isGroup,
             onSearch: _searchRequests.request,
+            pinned: _controller.chatPreferences.pinned.contains(chatKey),
+            muted: _controller.chatPreferences.muted.contains(chatKey),
+            onTogglePin: () => _togglePinned(chatKey),
+            onToggleMute: () => _toggleMuted(chatKey),
             canCall: _controller.canCall,
             onBack: () => unawaited(_controller.closeConversation()),
             onReconnect: () {},
@@ -431,7 +485,14 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
           Expanded(
             child: ConversationPanel(
               key: ValueKey(conversation.key),
-              messages: conversation.messages,
+              messages: conversation.shown,
+              username: _controller.session!.username,
+              scheduledCount: conversation.scheduled.length,
+              onSchedule: () => unawaited(_schedule()),
+              onShowScheduled: _showScheduled,
+              onReact: _controller.react,
+              onEdit: _controller.editMessage,
+              onDelete: _controller.deleteMessage,
               scrollController: _scroll,
               messageController: _message,
               canType: true,

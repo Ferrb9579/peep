@@ -28,6 +28,8 @@ Widget buildPlatformMediaView(String viewType, {bool mirror = true}) {
   return const SizedBox.shrink();
 }
 
+Future<void> muteNotifications(Set<String> contacts) async {}
+
 Future<void> cacheNotificationKey(
   String contact,
   DerivedKey key, {
