@@ -63,6 +63,8 @@ class MessengerHome extends StatefulWidget {
     this.onThemeMode,
     this.onChangePassword,
     this.onServerChanged,
+    this.detail,
+    this.selectedKey,
   });
 
   final TextEditingController signalingController;
@@ -93,9 +95,18 @@ class MessengerHome extends StatefulWidget {
   /// Called after the user saved a different server address.
   final VoidCallback? onServerChanged;
 
+  /// The open conversation. It sits beside the list on wide windows and
+  /// covers it on narrow ones.
+  final Widget? detail;
+
+  /// The contact username or group id shown in [detail].
+  final String? selectedKey;
+
   @override
   State<MessengerHome> createState() => _MessengerHomeState();
 }
+
+enum _Filter { all, unread, groups }
 
 class _MessengerHomeState extends State<MessengerHome> {
   final _searchController = TextEditingController();
@@ -103,7 +114,7 @@ class _MessengerHomeState extends State<MessengerHome> {
   bool _refreshing = false;
   int _tabIndex = 0;
   String _searchQuery = '';
-  bool _unreadOnly = false;
+  _Filter _filter = _Filter.all;
 
   @override
   void dispose() {
@@ -175,50 +186,6 @@ class _MessengerHomeState extends State<MessengerHome> {
     );
   }
 
-  void _showComposeSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (sheetContext) => SafeArea(
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ListTile(
-                  leading: const CircleAvatar(
-                    child: Icon(Icons.person_add_alt_1),
-                  ),
-                  title: const Text('New message'),
-                  subtitle: const Text('Start a private conversation'),
-                  onTap: widget.connecting
-                      ? null
-                      : () {
-                          Navigator.of(sheetContext).pop();
-                          Future<void>.delayed(Duration.zero, _showNewChat);
-                        },
-                ),
-                ListTile(
-                  leading: const CircleAvatar(child: Icon(Icons.group_add)),
-                  title: const Text('New group'),
-                  subtitle: const Text('Create an encrypted group'),
-                  onTap: widget.groupsBusy
-                      ? null
-                      : () {
-                          Navigator.of(sheetContext).pop();
-                          Future<void>.delayed(Duration.zero, _showNewGroup);
-                        },
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   bool _matchesSearch(String title, String subtitle) {
     final query = _searchQuery.trim().toLowerCase();
     if (query.isEmpty) return true;
@@ -231,225 +198,219 @@ class _MessengerHomeState extends State<MessengerHome> {
     setState(() => _searchQuery = '');
   }
 
-  Widget _inbox() {
-    final sourceEntries = widget.chatEntries;
-    final sourceGroups = widget.groups;
-    final entries = sourceEntries
-        .where(
-          (entry) =>
-              (!_unreadOnly || entry.unreadCount > 0) &&
-              _matchesSearch(entry.contactUsername, entry.lastText),
-        )
-        .toList(growable: false);
-    final groups = sourceGroups
-        .where(
-          (group) =>
-              (!_unreadOnly || group.unreadCount > 0) &&
-              _matchesSearch(
-                group.name,
-                '${group.members.length} members encrypted group',
-              ),
-        )
-        .toList(growable: false);
-    final empty = entries.isEmpty && groups.isEmpty;
-    final hasSourceContent =
-        sourceEntries.isNotEmpty || sourceGroups.isNotEmpty;
+  void _resetFilters() {
+    _clearSearch();
+    setState(() => _filter = _Filter.all);
+  }
 
-    final rows = <Widget>[
-      if (entries.isNotEmpty) _sectionLabel('DIRECT MESSAGES', entries.length),
+  /// The search text, if it could be the username of someone new.
+  String? get _newContact {
+    final query = _searchQuery.trim().toLowerCase().replaceFirst('@', '');
+    final known =
+        query == widget.session.username.toLowerCase() ||
+        widget.chatEntries.any(
+          (entry) => entry.contactUsername.toLowerCase() == query,
+        );
+    return known || !RegExp(r'^[a-z0-9_-]{3,32}$').hasMatch(query)
+        ? null
+        : query;
+  }
+
+  Widget _inbox() {
+    final entries = [
+      if (_filter != _Filter.groups)
+        for (final entry in widget.chatEntries)
+          if ((_filter == _Filter.all || entry.unreadCount > 0) &&
+              _matchesSearch(entry.contactUsername, entry.lastText))
+            entry,
+    ];
+    final groups = [
+      for (final group in widget.groups)
+        if ((_filter != _Filter.unread || group.unreadCount > 0) &&
+            _matchesSearch(group.name, group.members.join(' ')))
+          group,
+    ];
+    final newContact = _newContact;
+    final isNew = widget.chatEntries.isEmpty && widget.groups.isEmpty;
+    final rows = [
       for (final entry in entries)
         _ConversationTile.direct(
           entry: entry,
-          enabled: !widget.connecting,
-          onTap: () => widget.onOpenChatEntry(entry),
+          selected: widget.selectedKey == entry.contactUsername,
+          onTap: widget.connecting ? null : () => widget.onOpenChatEntry(entry),
         ),
-      if (groups.isNotEmpty) _sectionLabel('YOUR GROUPS', groups.length),
+      if (groups.isNotEmpty && entries.isNotEmpty) _sectionLabel('Groups'),
       for (final group in groups)
         _ConversationTile.group(
           group: group,
-          enabled: !widget.groupsBusy,
-          onTap: () => widget.onOpenGroup(group),
+          selected: widget.selectedKey == group.id,
+          onTap: widget.groupsBusy ? null : () => widget.onOpenGroup(group),
         ),
+      if (newContact != null) ...[
+        if (entries.isNotEmpty || groups.isNotEmpty)
+          _sectionLabel('Someone new'),
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          leading: PeepAvatar(label: newContact),
+          title: Text('Message @$newContact'),
+          onTap: widget.connecting
+              ? null
+              : () {
+                  widget.contactController.text = newContact;
+                  _clearSearch();
+                  widget.onConnect();
+                },
+        ),
+      ],
     ];
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: CustomScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(24, 8, 24, 18),
-              child: Column(
-                children: [
-                  if (widget.connecting)
-                    const Padding(
-                      padding: EdgeInsets.only(bottom: 14),
-                      child: LinearProgressIndicator(minHeight: 2),
-                    ),
-                  TextField(
-                    controller: _searchController,
-                    focusNode: _searchFocus,
-                    onChanged: (value) => setState(() => _searchQuery = value),
-                    textInputAction: TextInputAction.search,
-                    decoration: InputDecoration(
-                      hintText: 'Search or start a conversation',
-                      hintStyle: TextStyle(
-                        fontSize: 13,
-                        color: context.peep.muted,
-                      ),
-                      prefixIcon: const Icon(Icons.search_rounded, size: 21),
-                      suffixIcon: _searchQuery.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Clear search',
-                              onPressed: _clearSearch,
-                              icon: const Icon(Icons.close_rounded),
-                            ),
-                      fillColor: context.peep.surface,
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            _FilterPill(
-                              label: 'All',
-                              selected: !_unreadOnly,
-                              onTap: () => setState(() => _unreadOnly = false),
-                            ),
-                            _FilterPill(
-                              label: 'Unread',
-                              selected: _unreadOnly,
-                              onTap: () => setState(() => _unreadOnly = true),
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Refresh conversations',
-                        onPressed: widget.groupsBusy || _refreshing
-                            ? null
-                            : _refresh,
-                        icon: _refreshing
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : Icon(
-                                Icons.refresh_rounded,
-                                size: 20,
-                                color: context.peep.muted,
-                              ),
-                      ),
-                    ],
-                  ),
-                ],
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+          child: TextField(
+            controller: _searchController,
+            focusNode: _searchFocus,
+            onChanged: (value) => setState(() => _searchQuery = value),
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              hintText: 'Search or enter a username',
+              filled: true,
+              fillColor: context.peep.well,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
               ),
+              prefixIcon: const Icon(Icons.search_rounded, size: 20),
+              suffixIcon: _searchQuery.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      onPressed: _clearSearch,
+                      icon: const Icon(Icons.close_rounded, size: 20),
+                    ),
             ),
           ),
-          if (empty)
-            SliverToBoxAdapter(
-              child: _MessengerEmpty(
-                icon: hasSourceContent
-                    ? Icons.search_off_rounded
-                    : Icons.forum_outlined,
-                title: hasSourceContent
-                    ? 'No conversations found'
-                    : 'No messages yet',
-                message: hasSourceContent
-                    ? 'Try another search or switch back to all conversations.'
-                    : 'Your next good conversation starts with a hello.',
-                actionLabel: hasSourceContent
-                    ? 'Reset filters'
-                    : 'Start a conversation',
-                onAction: hasSourceContent
-                    ? () {
-                        _clearSearch();
-                        setState(() => _unreadOnly = false);
-                      }
-                    : _showNewChat,
-              ),
-            )
-          else
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              sliver: SliverList.builder(
-                itemCount: rows.length,
-                itemBuilder: (_, index) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: rows[index],
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final (filter, label) in const [
+                      (_Filter.all, 'All'),
+                      (_Filter.unread, 'Unread'),
+                      (_Filter.groups, 'Groups'),
+                    ])
+                      ChoiceChip(
+                        label: Text(label),
+                        selected: _filter == filter,
+                        onSelected: (_) => setState(() => _filter = filter),
+                      ),
+                  ],
                 ),
               ),
-            ),
-          if (widget.groupsBusy)
-            const SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.all(16),
-                child: LinearProgressIndicator(minHeight: 2),
+              IconButton(
+                tooltip: 'Refresh conversations',
+                onPressed: widget.groupsBusy || _refreshing ? null : _refresh,
+                icon: Icon(
+                  Icons.refresh_rounded,
+                  size: 20,
+                  color: context.peep.muted,
+                ),
               ),
-            ),
-          const SliverToBoxAdapter(child: SizedBox(height: 32)),
-        ],
-      ),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 2,
+          child: widget.connecting || widget.groupsBusy || _refreshing
+              ? const LinearProgressIndicator(minHeight: 2)
+              : null,
+        ),
+        Expanded(
+          child: rows.isEmpty
+              ? PeepEmpty(
+                  title: isNew ? 'No messages yet' : 'Nothing here',
+                  message: isNew
+                      ? 'You need a friend’s username to write to them.'
+                      : 'No conversation matches this search and filter.',
+                  action: isNew
+                      ? FilledButton(
+                          onPressed: _showNewChat,
+                          child: const Text('Start a conversation'),
+                        )
+                      : TextButton(
+                          onPressed: _resetFilters,
+                          child: const Text('Reset filters'),
+                        ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _refresh,
+                  child: ListView.separated(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 16),
+                    itemCount: rows.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 2),
+                    itemBuilder: (_, index) => rows[index],
+                  ),
+                ),
+        ),
+      ],
     );
   }
 
-  Widget _sectionLabel(String label, int count) => Padding(
-    padding: const EdgeInsets.fromLTRB(4, 12, 4, 14),
-    child: Row(
-      children: [
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 10,
-            letterSpacing: 1.4,
-            fontWeight: FontWeight.w700,
-            color: context.peep.muted,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          '$count',
-          style: TextStyle(fontSize: 11, color: context.peep.subtle),
-        ),
-      ],
+  Widget _sectionLabel(String label) => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
+    child: Text(
+      label,
+      style: Theme.of(
+        context,
+      ).textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
     ),
   );
 
   Widget _calls() {
     if (widget.callHistory.isEmpty) {
-      return const _MessengerEmpty(
-        icon: Icons.call_outlined,
+      return const PeepEmpty(
         title: 'No calls yet',
-        message: 'Calls you make or receive will appear here.',
+        message: 'Open a chat and tap the phone to call.',
       );
     }
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 16),
       itemCount: widget.callHistory.length,
-      separatorBuilder: (_, _) => const Divider(indent: 72),
       itemBuilder: (context, index) {
         final call = widget.callHistory[index];
         return ListTile(
-          leading: _Avatar(label: call.title),
-          title: Text(
-            call.title,
-            style: const TextStyle(fontWeight: FontWeight.w700),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          leading: PeepAvatar(label: call.title),
+          title: Text(call.title),
+          subtitle: Row(
+            children: [
+              Icon(
+                call.outgoing
+                    ? Icons.call_made_rounded
+                    : Icons.call_received_rounded,
+                size: 15,
+                color: context.peep.muted,
+                semanticLabel: call.outgoing ? 'Outgoing' : 'Incoming',
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(call.subtitle, overflow: TextOverflow.ellipsis),
+              ),
+            ],
           ),
-          subtitle: Text('${call.subtitle} • ${_compactTime(call.startedAt)}'),
-          trailing: Icon(
-            call.outgoing
-                ? Icons.call_made_rounded
-                : Icons.call_received_rounded,
-            color: context.peep.accent,
+          trailing: Text(
+            _compactTime(call.startedAt),
+            style: Theme.of(context).textTheme.bodySmall,
           ),
         );
       },
@@ -468,50 +429,79 @@ class _MessengerHomeState extends State<MessengerHome> {
     );
   }
 
+  void _showActivity() => showDialog<void>(
+    context: context,
+    builder: (context) => _MessengerDialog(
+      title: 'Connection activity',
+      actionLabel: 'Done',
+      onAction: () => Navigator.of(context).pop(),
+      child: SizedBox(
+        width: 400,
+        height: 220,
+        child: ListView(
+          children: [
+            for (final log in widget.logs.reversed)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Text(log, style: const TextStyle(fontSize: 13)),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   Widget _settings() => ListView(
-    padding: const EdgeInsets.fromLTRB(12, 16, 12, 24),
+    padding: const EdgeInsets.fromLTRB(8, 4, 8, 24),
     children: [
-      Container(
-        margin: const EdgeInsets.only(bottom: 20),
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: context.peep.surface,
-          borderRadius: BorderRadius.circular(22),
-        ),
-        child: ListTile(
-          leading: _Avatar(label: widget.session.username),
-          title: Text(
-            '@${widget.session.username}',
-            style: const TextStyle(fontWeight: FontWeight.w800),
-          ),
-          subtitle: Text(widget.session.email, overflow: TextOverflow.ellipsis),
-        ),
-      ),
       Padding(
-        padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
-        child: Text(
-          'PREFERENCES',
-          style: TextStyle(
-            fontSize: 10,
-            letterSpacing: 1.4,
-            fontWeight: FontWeight.w700,
-            color: context.peep.muted,
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+        child: Row(
+          children: [
+            PeepAvatar(label: widget.session.username, radius: 30),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '@${widget.session.username}',
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  Text(
+                    widget.session.email,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: context.peep.muted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      if (widget.onThemeMode case final onThemeMode?) ...[
+        _sectionLabel('Appearance'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: SegmentedButton<ThemeMode>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: ThemeMode.system, label: Text('Auto')),
+              ButtonSegment(value: ThemeMode.light, label: Text('Light')),
+              ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
+            ],
+            selected: {widget.themeMode},
+            onSelectionChanged: (modes) => onThemeMode(modes.single),
           ),
         ),
-      ),
+      ],
+      _sectionLabel('Privacy and account'),
       _SettingsTile(
-        icon: Icons.person_outline,
-        title: 'Account',
+        icon: Icons.lock_outline_rounded,
+        title: 'How Peep protects you',
         onTap: () => _showSettingsInfo(
-          'Account',
-          '@${widget.session.username}\n${widget.session.email}',
-        ),
-      ),
-      _SettingsTile(
-        icon: Icons.lock_outline,
-        title: 'Privacy',
-        onTap: () => _showSettingsInfo(
-          'Privacy',
+          'How Peep protects you',
           'Messages, attachments and group chats are end-to-end encrypted with '
               'X25519 and post-quantum ML-KEM-768 keys that stay on this '
               'device.\n\n'
@@ -523,69 +513,30 @@ class _MessengerHomeState extends State<MessengerHome> {
       ),
       if (widget.onChangePassword != null)
         _SettingsTile(
-          icon: Icons.password_rounded,
+          icon: Icons.key_outlined,
           title: 'Change password',
           onTap: _showChangePassword,
         ),
-      if (widget.onThemeMode case final onThemeMode?)
-        ListTile(
-          leading: const Icon(Icons.contrast_rounded),
-          title: const Text('Appearance'),
-          trailing: DropdownButtonHideUnderline(
-            child: DropdownButton<ThemeMode>(
-              value: widget.themeMode,
-              borderRadius: BorderRadius.circular(14),
-              items: const [
-                DropdownMenuItem(
-                  value: ThemeMode.system,
-                  child: Text('Match device'),
-                ),
-                DropdownMenuItem(value: ThemeMode.light, child: Text('Light')),
-                DropdownMenuItem(value: ThemeMode.dark, child: Text('Dark')),
-              ],
-              onChanged: (mode) {
-                if (mode != null) onThemeMode(mode);
-              },
-            ),
-          ),
-        ),
+      _sectionLabel('Calls and connection'),
       _SettingsTile(
         icon: Icons.tune_rounded,
         title: 'Call & media quality',
         onTap: widget.onMediaSettings,
       ),
       _SettingsTile(
-        icon: Icons.hub_outlined,
+        icon: Icons.dns_outlined,
         title: 'Connection settings',
         onTap: _showConnectionSettings,
       ),
       _SettingsTile(
-        icon: Icons.terminal_rounded,
+        icon: Icons.receipt_long_outlined,
         title: 'Connection activity',
-        onTap: () => showDialog<void>(
-          context: context,
-          builder: (context) => _MessengerDialog(
-            title: 'Connection activity',
-            actionLabel: 'Done',
-            onAction: () => Navigator.of(context).pop(),
-            child: SizedBox(
-              width: 400,
-              height: 220,
-              child: ListView(
-                children: widget.logs.reversed
-                    .map(
-                      (log) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Text(log, style: const TextStyle(fontSize: 12)),
-                      ),
-                    )
-                    .toList(growable: false),
-              ),
-            ),
-          ),
-        ),
+        onTap: _showActivity,
       ),
-      const Divider(),
+      const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Divider(),
+      ),
       _SettingsTile(
         icon: Icons.logout_rounded,
         title: 'Sign out',
@@ -595,107 +546,90 @@ class _MessengerHomeState extends State<MessengerHome> {
     ],
   );
 
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      final wide = constraints.maxWidth >= 900;
-      const titles = ['Chats', 'Calls', 'Settings'];
-      const subtitles = [
-        'A little closer to your people.',
-        'Make time for a real conversation.',
-        'Make yourself at home.',
-      ];
-      final body = switch (_tabIndex) {
-        0 => _inbox(),
-        1 => _calls(),
-        _ => _settings(),
-      };
-      final content = Column(
-        children: [
-          Padding(
-            padding: EdgeInsets.fromLTRB(24, wide ? 32 : 18, 20, 20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (!wide) ...[
-                  Row(
-                    children: [
-                      const PeepBrand(),
-                      const Spacer(),
-                      PeepAvatar(label: widget.session.username, radius: 18),
-                    ],
+  static const _tabs = [
+    (Icons.chat_bubble_outline_rounded, Icons.chat_bubble_rounded, 'Chats'),
+    (Icons.call_outlined, Icons.call_rounded, 'Calls'),
+    (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
+  ];
+
+  bool get _hasUnread =>
+      widget.chatEntries.any((entry) => entry.unreadCount > 0) ||
+      widget.groups.any((group) => group.unreadCount > 0);
+
+  Widget _tabIcon(int index, {required bool selected}) {
+    final (outlined, filled, _) = _tabs[index];
+    return Badge(
+      isLabelVisible: index == 0 && _hasUnread,
+      backgroundColor: context.peep.danger,
+      smallSize: 8,
+      child: Icon(selected ? filled : outlined),
+    );
+  }
+
+  /// The header and content of the current tab.
+  Widget _pane() => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
+        child: SizedBox(
+          height: 44,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _tabs[_tabIndex].$3,
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+              ),
+              if (_tabIndex == 0)
+                PopupMenuButton<VoidCallback>(
+                  tooltip: 'New conversation',
+                  icon: const Icon(Icons.edit_square),
+                  style: IconButton.styleFrom(
+                    backgroundColor: PeepColors.yellow,
+                    foregroundColor: PeepColors.ink,
+                    iconSize: 20,
                   ),
-                  const SizedBox(height: 26),
-                ],
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            titles[_tabIndex],
-                            style: Theme.of(context).textTheme.headlineLarge,
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            subtitles[_tabIndex],
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: context.peep.muted,
-                            ),
-                          ),
-                        ],
-                      ),
+                  position: PopupMenuPosition.under,
+                  onSelected: (action) => action(),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: _showNewChat,
+                      enabled: !widget.connecting,
+                      child: const Text('New message'),
                     ),
-                    if (_tabIndex == 0)
-                      IconButton.filled(
-                        tooltip: 'New message',
-                        onPressed: widget.connecting ? null : _showNewChat,
-                        style: IconButton.styleFrom(
-                          backgroundColor: PeepColors.primary,
-                          foregroundColor: Colors.white,
-                        ),
-                        icon: const Icon(Icons.edit_outlined, size: 20),
-                      ),
-                    const SizedBox(width: 6),
-                    IconButton(
-                      tooltip: 'More options',
-                      onPressed: _showComposeSheet,
-                      icon: const Icon(Icons.more_horiz_rounded),
+                    PopupMenuItem(
+                      value: _showNewGroup,
+                      enabled: !widget.groupsBusy,
+                      child: const Text('New group'),
                     ),
                   ],
                 ),
-              ],
-            ),
+            ],
           ),
-          Expanded(
-            child: AnimatedSwitcher(
-              duration: peepMotion(context),
-              child: KeyedSubtree(key: ValueKey(_tabIndex), child: body),
-            ),
+        ),
+      ),
+      Expanded(
+        child: AnimatedSwitcher(
+          duration: peepMotion(context),
+          child: KeyedSubtree(
+            key: ValueKey(_tabIndex),
+            child: switch (_tabIndex) {
+              0 => _inbox(),
+              1 => _calls(),
+              _ => _settings(),
+            },
           ),
-          if (_tabIndex == 0)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 16, top: 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.lock_outline_rounded,
-                    size: 13,
-                    color: context.peep.muted,
-                  ),
-                  SizedBox(width: 6),
-                  Text(
-                    'End-to-end encrypted',
-                    style: TextStyle(fontSize: 11, color: context.peep.muted),
-                  ),
-                ],
-              ),
-            ),
-        ],
-      );
+        ),
+      ),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final wide = constraints.maxWidth >= 860;
+      final detail = widget.detail;
       return CallbackShortcuts(
         bindings: {
           const SingleActivator(LogicalKeyboardKey.keyK, control: true):
@@ -710,196 +644,120 @@ class _MessengerHomeState extends State<MessengerHome> {
         child: Focus(
           autofocus: true,
           child: Material(
-            color: context.peep.canvas,
-            child: Row(
-              children: [
-                if (wide) _sidebar(),
-                Expanded(
-                  child: Column(
+            color: context.peep.surface,
+            child: wide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(
-                        child: Align(
-                          alignment: Alignment.topCenter,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 960),
-                            child: content,
-                          ),
-                        ),
+                      _rail(),
+                      SizedBox(
+                        width: (constraints.maxWidth * .3).clamp(300, 380),
+                        child: _pane(),
                       ),
-                      if (!wide)
-                        NavigationBar(
-                          selectedIndex: _tabIndex,
-                          onDestinationSelected: (index) =>
-                              setState(() => _tabIndex = index),
-                          destinations: const [
-                            NavigationDestination(
-                              icon: Icon(Icons.chat_bubble_outline_rounded),
-                              selectedIcon: Icon(Icons.chat_bubble_rounded),
-                              label: 'Chats',
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                        child:
+                            detail ??
+                            const PeepEmpty(
+                              title: 'No chat open',
+                              message: 'Pick one from the list to read it.',
                             ),
-                            NavigationDestination(
-                              icon: Icon(Icons.call_outlined),
-                              selectedIcon: Icon(Icons.call_rounded),
-                              label: 'Calls',
-                            ),
-                            NavigationDestination(
-                              icon: Icon(Icons.settings_outlined),
-                              selectedIcon: Icon(Icons.settings_rounded),
-                              label: 'Settings',
-                            ),
-                          ],
-                        ),
+                      ),
                     ],
-                  ),
-                ),
-              ],
-            ),
+                  )
+                : detail ??
+                      Column(
+                        children: [
+                          Expanded(child: _pane()),
+                          const Divider(height: 1),
+                          NavigationBar(
+                            selectedIndex: _tabIndex,
+                            onDestinationSelected: (index) =>
+                                setState(() => _tabIndex = index),
+                            destinations: [
+                              for (final (index, tab) in _tabs.indexed)
+                                NavigationDestination(
+                                  icon: _tabIcon(index, selected: false),
+                                  selectedIcon: _tabIcon(index, selected: true),
+                                  label: tab.$3,
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
           ),
         ),
       );
     },
   );
 
-  Widget _sidebar() => Container(
-    width: 246,
-    color: context.peep.sidebar,
-    padding: const EdgeInsets.fromLTRB(20, 32, 20, 24),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Padding(
-          padding: EdgeInsets.only(left: 12),
-          child: PeepBrand(light: true),
-        ),
-        const SizedBox(height: 44),
-        const Padding(
-          padding: EdgeInsets.only(left: 16, bottom: 14),
-          child: Text(
-            'YOUR SPACE',
-            style: TextStyle(
-              color: Color(0xff86a4a8),
-              fontSize: 10,
-              letterSpacing: 1.8,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-        for (var index = 0; index < 3; index++)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Material(
-              color: _tabIndex == index
-                  ? const Color(0xff2b484e)
-                  : Colors.transparent,
-              borderRadius: BorderRadius.circular(14),
+  Widget _rail() => Container(
+    width: 84,
+    color: context.peep.well,
+    padding: const EdgeInsets.symmetric(vertical: 20),
+    // Scrolls when large text or a short window leaves too little room.
+    child: SingleChildScrollView(
+      child: Column(
+        children: [
+          const PeepMark(width: 44),
+          const SizedBox(height: 24),
+          for (final (index, tab) in _tabs.indexed)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
               child: Semantics(
                 selected: _tabIndex == index,
                 button: true,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(14),
                   onTap: () => setState(() => _tabIndex = index),
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: Column(
                       children: [
-                        Icon(
-                          [
-                            Icons.forum_outlined,
-                            Icons.call_outlined,
-                            Icons.settings_outlined,
-                          ][index],
-                          color: _tabIndex == index
-                              ? PeepColors.mint
-                              : const Color(0xffa9bec1),
-                          size: 21,
-                        ),
-                        const SizedBox(width: 14),
-                        Text(
-                          ['Chats', 'Calls', 'Settings'][index],
-                          style: TextStyle(
+                        AnimatedContainer(
+                          duration: peepMotion(context),
+                          width: 52,
+                          height: 34,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
                             color: _tabIndex == index
-                                ? Colors.white
-                                : const Color(0xffa9bec1),
-                            fontWeight: FontWeight.w600,
+                                ? PeepColors.yellow
+                                : PeepColors.yellow.withValues(alpha: 0),
+                            borderRadius: BorderRadius.circular(17),
+                          ),
+                          child: IconTheme.merge(
+                            data: IconThemeData(
+                              size: 21,
+                              color: _tabIndex == index
+                                  ? PeepColors.ink
+                                  : context.peep.muted,
+                            ),
+                            child: _tabIcon(
+                              index,
+                              selected: _tabIndex == index,
+                            ),
                           ),
                         ),
-                        if (index == 0 &&
-                            (widget.chatEntries.any((e) => e.unreadCount > 0) ||
-                                widget.groups.any(
-                                  (g) => g.unreadCount > 0,
-                                ))) ...[
-                          const Spacer(),
-                          const Icon(
-                            Icons.circle,
-                            size: 7,
-                            color: PeepColors.mint,
+                        const SizedBox(height: 3),
+                        Text(
+                          tab.$3,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: _tabIndex == index
+                                ? context.peep.ink
+                                : context.peep.muted,
                           ),
-                        ],
+                        ),
+                        const SizedBox(height: 4),
                       ],
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-        const Spacer(),
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: const Color(0xff355159)),
-          ),
-          child: const Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(
-                Icons.waving_hand_outlined,
-                color: PeepColors.mint,
-                size: 26,
-              ),
-              SizedBox(height: 14),
-              Text(
-                'Good to have you here.',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              SizedBox(height: 8),
-              Text(
-                'A quiet corner of the internet, for you and your people.',
-                style: TextStyle(
-                  color: Color(0xffa9bec1),
-                  fontSize: 12,
-                  height: 1.6,
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 24),
-        Row(
-          children: [
-            PeepAvatar(label: widget.session.username, radius: 18),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                '@${widget.session.username}',
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-              ),
-            ),
-            IconButton(
-              tooltip: 'Account settings',
-              onPressed: () => setState(() => _tabIndex = 2),
-              icon: const Icon(
-                Icons.chevron_right_rounded,
-                color: Color(0xffa9bec1),
-              ),
-            ),
-          ],
-        ),
-      ],
+        ],
+      ),
     ),
   );
 }
@@ -1203,7 +1061,7 @@ class _ConnectionSettingsDialogState extends State<_ConnectionSettingsDialog> {
         textInputAction: TextInputAction.done,
         onFieldSubmitted: (_) => _save(),
         decoration: const InputDecoration(
-          labelText: 'Signaling server URL',
+          labelText: 'Server address',
           prefixIcon: Icon(Icons.dns_outlined),
         ),
         validator: (value) {
@@ -1246,219 +1104,132 @@ class _MessengerDialog extends StatelessWidget {
   );
 }
 
-class _FilterPill extends StatelessWidget {
-  const _FilterPill({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Material(
-    color: selected ? PeepColors.primary : context.peep.surface,
-    shape: StadiumBorder(
-      side: BorderSide(
-        color: selected ? PeepColors.primary : context.peep.border,
-      ),
-    ),
-    child: InkWell(
-      customBorder: const StadiumBorder(),
-      onTap: onTap,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 64, minHeight: 40),
-        child: Center(
-          widthFactor: 1,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Text(
-              label,
-              style: TextStyle(
-                color: selected ? Colors.white : context.peep.ink,
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
 class _ConversationTile extends StatelessWidget {
   const _ConversationTile.direct({
-    required this.entry,
-    required this.enabled,
+    required ChatListEntry this.entry,
+    required this.selected,
     required this.onTap,
   }) : group = null;
   const _ConversationTile.group({
-    required this.group,
-    required this.enabled,
+    required GroupSummary this.group,
+    required this.selected,
     required this.onTap,
   }) : entry = null;
+
   final ChatListEntry? entry;
   final GroupSummary? group;
-  final bool enabled;
-  final VoidCallback onTap;
+  final bool selected;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final direct = entry != null;
-    final unreadGroup = group?.unreadCount ?? 0;
-    final title = direct ? entry!.contactUsername : group!.name;
-    final subtitle = direct
-        ? entry!.lastText
-        : unreadGroup > 0
-        ? '$unreadGroup new encrypted ${unreadGroup == 1 ? 'message' : 'messages'}'
-        : '${group!.members.length} members • Encrypted group';
-    final unread = direct ? entry!.unreadCount : group!.unreadCount;
-    return Material(
-      color: unread > 0
-          ? context.peep.surface
-          : context.peep.surface.withValues(alpha: .65),
-      borderRadius: BorderRadius.circular(18),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(18),
-        onTap: enabled ? onTap : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 16),
-          child: Row(
-            children: [
-              _Avatar(label: title, group: !direct),
-              const SizedBox(width: 13),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: context.peep.ink,
-                        fontSize: 15,
-                        fontWeight: unread > 0
-                            ? FontWeight.w800
-                            : FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: context.peep.muted, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                height: 52,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      direct
-                          ? entry!.displayTime ?? _compactTime(entry!.updatedAt)
-                          : '',
-                      style: TextStyle(color: context.peep.muted, fontSize: 11),
-                    ),
-                    if (unread > 0) ...[
-                      const SizedBox(height: 8),
-                      Container(
-                        constraints: const BoxConstraints(minWidth: 22),
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        height: 22,
-                        alignment: Alignment.center,
-                        decoration: const BoxDecoration(
-                          color: PeepColors.primary,
-                          borderRadius: BorderRadius.all(Radius.circular(11)),
-                        ),
-                        child: Text(
-                          unread > 99 ? '99+' : '$unread',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
+    final entry = this.entry;
+    final group = this.group;
+    final title = entry?.contactUsername ?? group!.name;
+    final unread = entry?.unreadCount ?? group!.unreadCount;
+    final subtitle =
+        entry?.lastText ??
+        switch (unread) {
+          0 => '${group!.members.length} members',
+          1 => 'New encrypted message',
+          _ => '$unread new encrypted messages',
+        };
+    return Semantics(
+      selected: selected,
+      child: Material(
+        color: selected ? context.peep.selected : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+            child: Row(
+              children: [
+                PeepAvatar(label: title, group: group != null, radius: 23),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
                           ),
-                        ),
+                          if (entry != null) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              entry.displayTime ??
+                                  _compactTime(entry.updatedAt),
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: unread > 0
+                                    ? context.peep.ink
+                                    : context.peep.muted,
+                                fontWeight: unread > 0
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ),
+                            ),
+                          ),
+                          if (unread > 0)
+                            Container(
+                              margin: const EdgeInsets.only(left: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 20,
+                                minHeight: 20,
+                              ),
+                              alignment: Alignment.center,
+                              decoration: const BoxDecoration(
+                                color: PeepColors.yellow,
+                                borderRadius: BorderRadius.all(
+                                  Radius.circular(10),
+                                ),
+                              ),
+                              child: Text(
+                                unread > 99 ? '99+' : '$unread',
+                                style: const TextStyle(
+                                  color: PeepColors.ink,
+                                  fontSize: 12,
+                                  height: 1.2,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     );
   }
-}
-
-class _Avatar extends StatelessWidget {
-  const _Avatar({required this.label, this.group = false});
-  final String label;
-  final bool group;
-  @override
-  Widget build(BuildContext context) => PeepAvatar(label: label, group: group);
-}
-
-class _MessengerEmpty extends StatelessWidget {
-  const _MessengerEmpty({
-    required this.icon,
-    required this.title,
-    required this.message,
-    this.actionLabel,
-    this.onAction,
-  });
-
-  final IconData icon;
-  final String title;
-  final String message;
-  final String? actionLabel;
-  final VoidCallback? onAction;
-
-  @override
-  Widget build(BuildContext context) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CircleAvatar(
-            radius: 30,
-            backgroundColor: context.peep.primarySoft,
-            foregroundColor: context.peep.accent,
-            child: Icon(icon, size: 28),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            title,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: context.peep.muted),
-          ),
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(height: 20),
-            FilledButton.icon(
-              onPressed: onAction,
-              icon: const Icon(Icons.edit_rounded, size: 18),
-              label: Text(actionLabel!),
-            ),
-          ],
-        ],
-      ),
-    ),
-  );
 }
 
 class _SettingsTile extends StatelessWidget {
@@ -1474,12 +1245,12 @@ class _SettingsTile extends StatelessWidget {
   final bool destructive;
   @override
   Widget build(BuildContext context) => ListTile(
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
     leading: Icon(icon, color: destructive ? context.peep.danger : null),
     title: Text(
       title,
       style: TextStyle(color: destructive ? context.peep.danger : null),
     ),
-    trailing: const Icon(Icons.chevron_right),
     onTap: onTap,
   );
 }

@@ -33,3 +33,9 @@ dev_dependencies:
   shared_preferences_platform_interface: ^2.4.1
 flutter:
   uses-material-design: true
+  assets:
+    - assets/fonts/OFL.txt
+  fonts:
+    - family: Figtree
+      fonts:
+        - asset: assets/fonts/Figtree.ttf

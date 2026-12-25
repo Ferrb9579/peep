@@ -1,71 +1,77 @@
 import 'package:flutter/material.dart';
 
-/// Brand colors that look the same in light and dark mode.
+/// Fixed colors. Everything that follows the brightness is in [PeepPalette].
 abstract final class PeepColors {
-  static const primary = Color(0xff087f73);
-  static const navy = Color(0xff142d34);
-  static const mint = Color(0xffb8ecce);
-  static const danger = Color(0xffba3e43);
+  static const yellow = Color(0xffffd02f);
+  static const ink = Color(0xff15161a);
+  static const danger = Color(0xffd63a3a);
+
+  // Calls are always dark, so video stands out.
+  static const callBackground = Color(0xff0e0f12);
+  static const callTile = Color(0xff1e2025);
+  static const callControl = Color(0xff2b2d34);
+  static const callMuted = Color(0xffb4b7c0);
+  static const answer = Color(0xff1f8a4c);
 }
 
 /// Colors that follow the current brightness, read through `context.peep`.
 class PeepPalette extends ThemeExtension<PeepPalette> {
   const PeepPalette({
-    required this.accent,
-    required this.primarySoft,
     required this.ink,
     required this.muted,
-    required this.subtle,
     required this.border,
-    required this.canvas,
     required this.surface,
-    required this.sidebar,
+    required this.well,
+    required this.selected,
+    required this.bubble,
+    required this.onBubble,
+    required this.read,
     required this.success,
     required this.warning,
     required this.danger,
   });
 
   static const light = PeepPalette(
-    accent: PeepColors.primary,
-    primarySoft: Color(0xffe5f4ef),
-    ink: Color(0xff182c34),
-    muted: Color(0xff5f7076),
-    subtle: Color(0xff6f7e83),
-    border: Color(0xffe2e8e5),
-    canvas: Color(0xfff6f8f5),
+    ink: PeepColors.ink,
+    muted: Color(0xff5d606a),
+    border: Color(0xffe3e4e9),
     surface: Colors.white,
-    sidebar: PeepColors.navy,
-    success: Color(0xff087f73),
-    warning: Color(0xff8a5715),
-    danger: PeepColors.danger,
+    well: Color(0xfff1f2f5),
+    selected: Color(0xfffff1b8),
+    bubble: Color(0xffffdd66),
+    onBubble: PeepColors.ink,
+    read: Color(0xff0a56b5),
+    success: Color(0xff1f8a4c),
+    warning: Color(0xff8d5500),
+    danger: Color(0xffc42b2b),
   );
 
   static const dark = PeepPalette(
-    accent: Color(0xff6fd6c5),
-    primarySoft: Color(0xff1d4a48),
-    ink: Color(0xffe6efed),
-    muted: Color(0xff9db1b4),
-    subtle: Color(0xff8a9fa3),
-    border: Color(0xff28424a),
-    canvas: Color(0xff0e1f25),
-    surface: Color(0xff172c33),
-    sidebar: Color(0xff0a181d),
-    success: Color(0xff6fd6c5),
-    warning: Color(0xfff0bd74),
-    danger: Color(0xffff9a9d),
+    ink: Color(0xfff2f2f4),
+    muted: Color(0xffa5a8b2),
+    border: Color(0xff2d2f36),
+    surface: Color(0xff16171a),
+    well: Color(0xff24262b),
+    selected: Color(0xff372f14),
+    bubble: Color(0xff4b3d0c),
+    onBubble: Color(0xfffff4cf),
+    read: Color(0xff86c8ff),
+    success: Color(0xff57cc8a),
+    warning: Color(0xfff2b95c),
+    danger: Color(0xffff8a8a),
   );
 
-  /// Accent for text, icons and outlines. Filled shapes with white content
-  /// use [PeepColors.primary] in both modes.
-  final Color accent;
-  final Color primarySoft;
   final Color ink;
   final Color muted;
-  final Color subtle;
   final Color border;
-  final Color canvas;
   final Color surface;
-  final Color sidebar;
+
+  /// Fills fields, received messages and the navigation rail.
+  final Color well;
+  final Color selected;
+  final Color bubble;
+  final Color onBubble;
+  final Color read;
   final Color success;
   final Color warning;
   final Color danger;
@@ -89,193 +95,394 @@ extension PeepPaletteContext on BuildContext {
 }
 
 ThemeData buildPeepTheme([Brightness brightness = Brightness.light]) {
-  final colors = brightness == Brightness.dark
-      ? PeepPalette.dark
-      : PeepPalette.light;
+  final dark = brightness == Brightness.dark;
+  final colors = dark ? PeepPalette.dark : PeepPalette.light;
+  final raised = dark ? const Color(0xff1f2126) : Colors.white;
   final base = ThemeData(
     useMaterial3: true,
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: PeepColors.primary,
-      brightness: brightness,
-      primary: colors.accent,
-      onPrimary: brightness == Brightness.dark ? PeepColors.navy : Colors.white,
-      surface: colors.surface,
-      onSurface: colors.ink,
-      error: colors.danger,
-    ),
+    fontFamily: 'Figtree',
+    colorScheme:
+        ColorScheme.fromSeed(
+          seedColor: PeepColors.yellow,
+          brightness: brightness,
+        ).copyWith(
+          primary: colors.ink,
+          onPrimary: colors.surface,
+          surface: colors.surface,
+          onSurface: colors.ink,
+          onSurfaceVariant: colors.muted,
+          surfaceContainerHighest: colors.well,
+          outline: colors.border,
+          outlineVariant: colors.border,
+          error: colors.danger,
+        ),
   );
-  final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(16));
+  RoundedRectangleBorder rounded(double radius) =>
+      RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
+  OutlineInputBorder field(Color color, [double width = 1]) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: color, width: width),
+      );
+  TextStyle text(double size, FontWeight weight, double height) => TextStyle(
+    fontFamily: 'Figtree',
+    fontSize: size,
+    fontWeight: weight,
+    height: height,
+    letterSpacing: 0,
+    color: colors.ink,
+  );
   return base.copyWith(
     extensions: [colors],
-    scaffoldBackgroundColor: colors.canvas,
+    scaffoldBackgroundColor: colors.surface,
     dividerColor: colors.border,
+    dividerTheme: DividerThemeData(color: colors.border, space: 1),
     textTheme: base.textTheme
         .apply(bodyColor: colors.ink, displayColor: colors.ink)
         .copyWith(
-          headlineLarge: TextStyle(
-            fontSize: 38,
-            height: 1.15,
-            fontWeight: FontWeight.w800,
-            letterSpacing: -1.4,
-            color: colors.ink,
-          ),
-          headlineSmall: TextStyle(
-            fontSize: 28,
-            height: 1.2,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -.8,
-            color: colors.ink,
-          ),
-          titleLarge: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -.3,
-            color: colors.ink,
-          ),
-          bodyMedium: TextStyle(fontSize: 14, height: 1.5, color: colors.ink),
-          bodySmall: TextStyle(fontSize: 12, height: 1.4, color: colors.muted),
+          headlineLarge: text(28, FontWeight.w700, 1.2),
+          headlineSmall: text(24, FontWeight.w700, 1.25),
+          titleLarge: text(19, FontWeight.w700, 1.3),
+          titleMedium: text(15, FontWeight.w600, 1.35),
+          bodyLarge: text(15, FontWeight.w400, 1.4),
+          bodyMedium: text(14, FontWeight.w400, 1.45),
+          bodySmall: text(
+            12.5,
+            FontWeight.w400,
+            1.4,
+          ).copyWith(color: colors.muted),
         ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: colors.canvas,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(color: colors.border),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(color: colors.border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(color: colors.accent, width: 1.5),
-      ),
+      fillColor: colors.surface,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+      border: field(colors.border),
+      enabledBorder: field(colors.border),
+      disabledBorder: field(colors.border),
+      focusedBorder: field(colors.ink, 1.5),
+      errorBorder: field(colors.danger),
+      focusedErrorBorder: field(colors.danger, 1.5),
       labelStyle: TextStyle(color: colors.muted),
-      hintStyle: TextStyle(color: colors.subtle),
+      hintStyle: TextStyle(color: colors.muted),
+      prefixIconColor: colors.muted,
+      suffixIconColor: colors.muted,
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(48, 52),
-        shape: shape,
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+        backgroundColor: PeepColors.yellow,
+        foregroundColor: PeepColors.ink,
+        disabledBackgroundColor: colors.well,
+        disabledForegroundColor: colors.muted,
+        minimumSize: const Size(48, 48),
+        shape: rounded(12),
+        textStyle: text(15, FontWeight.w600, 1.2),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(48, 48),
-        shape: shape,
+        shape: rounded(12),
         side: BorderSide(color: colors.border),
+        textStyle: text(15, FontWeight.w600, 1.2),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: colors.ink,
+        shape: rounded(10),
+        textStyle: text(14, FontWeight.w600, 1.2),
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
-        minimumSize: const Size(48, 48),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        foregroundColor: colors.ink,
+        minimumSize: const Size(44, 44),
+        iconSize: 22,
       ),
     ),
-    dialogTheme: DialogThemeData(
-      backgroundColor: colors.surface,
+    chipTheme: base.chipTheme.copyWith(
+      backgroundColor: colors.well,
+      selectedColor: PeepColors.yellow,
+      side: BorderSide.none,
+      shape: const StadiumBorder(),
+      showCheckmark: false,
+      labelStyle: text(13, FontWeight.w600, 1.2),
+      secondaryLabelStyle: text(
+        13,
+        FontWeight.w600,
+        1.2,
+      ).copyWith(color: PeepColors.ink),
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: SegmentedButton.styleFrom(
+        foregroundColor: colors.muted,
+        selectedBackgroundColor: colors.selected,
+        selectedForegroundColor: colors.ink,
+        side: BorderSide(color: colors.border),
+        shape: rounded(12),
+        textStyle: text(14, FontWeight.w600, 1.2),
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected)
+            ? PeepColors.ink
+            : colors.muted,
+      ),
+      trackColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected)
+            ? PeepColors.yellow
+            : colors.well,
+      ),
+    ),
+    sliderTheme: base.sliderTheme.copyWith(
+      activeTrackColor: PeepColors.yellow,
+      inactiveTrackColor: colors.well,
+      thumbColor: colors.ink,
+      trackHeight: 6,
+      // One division per unit would otherwise paint thousands of ticks.
+      tickMarkShape: SliderTickMarkShape.noTickMark,
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: dark ? PeepColors.yellow : colors.ink,
+      linearTrackColor: colors.well,
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: raised,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      shape: rounded(14),
+      textStyle: text(14, FontWeight.w500, 1.3),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: raised,
+      surfaceTintColor: Colors.transparent,
+      shape: rounded(20),
+      titleTextStyle: text(19, FontWeight.w700, 1.3),
     ),
     bottomSheetTheme: BottomSheetThemeData(
-      backgroundColor: colors.surface,
+      backgroundColor: raised,
+      surfaceTintColor: Colors.transparent,
       showDragHandle: true,
+      dragHandleColor: colors.border,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+    ),
+    listTileTheme: ListTileThemeData(
+      iconColor: colors.muted,
+      shape: rounded(12),
+      titleTextStyle: text(15, FontWeight.w500, 1.35),
+      subtitleTextStyle: text(
+        13,
+        FontWeight.w400,
+        1.4,
+      ).copyWith(color: colors.muted),
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: colors.surface,
-      indicatorColor: colors.primarySoft,
-      height: 76,
-      labelTextStyle: WidgetStateProperty.resolveWith(
-        (states) => TextStyle(
-          fontSize: 12,
-          fontWeight: states.contains(WidgetState.selected)
-              ? FontWeight.w700
-              : FontWeight.w500,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: PeepColors.yellow,
+      height: 68,
+      iconTheme: WidgetStateProperty.resolveWith(
+        (states) => IconThemeData(
+          size: 22,
           color: states.contains(WidgetState.selected)
-              ? colors.accent
+              ? PeepColors.ink
               : colors.muted,
         ),
       ),
+      labelTextStyle: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected)
+            ? text(12, FontWeight.w600, 1.2)
+            : text(12, FontWeight.w500, 1.2).copyWith(color: colors.muted),
+      ),
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: colors.ink,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      textStyle: text(12, FontWeight.w500, 1.3).copyWith(color: colors.surface),
+      waitDuration: const Duration(milliseconds: 400),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      backgroundColor: PeepColors.navy,
-      shape: shape,
+      width: 380,
+      backgroundColor: dark ? const Color(0xff33363e) : PeepColors.ink,
+      contentTextStyle: text(
+        14,
+        FontWeight.w500,
+        1.4,
+      ).copyWith(color: Colors.white),
+      shape: rounded(12),
     ),
   );
 }
 
-class PeepBrand extends StatelessWidget {
-  const PeepBrand({super.key, this.light = false});
-  final bool light;
-  @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: light ? PeepColors.mint : PeepColors.primary,
-          borderRadius: BorderRadius.circular(13),
-        ),
-        child: Icon(
-          Icons.forum_rounded,
-          size: 21,
-          color: light ? PeepColors.navy : Colors.white,
-        ),
-      ),
-      const SizedBox(width: 10),
-      Text(
-        'peep',
-        style: TextStyle(
-          fontSize: 27,
-          fontWeight: FontWeight.w800,
-          letterSpacing: -1.2,
-          color: light ? Colors.white : context.peep.ink,
-        ),
-      ),
-    ],
+const _personColors = [
+  Color(0xffff9d8a),
+  Color(0xff8cc8ff),
+  Color(0xff8fddb0),
+  Color(0xffc3b1ff),
+  Color(0xffffa9d0),
+  Color(0xff7edbe0),
+  Color(0xffffb870),
+];
+
+/// The color that stands for one person or group everywhere.
+Color personColor(String name) {
+  final sum = name.toLowerCase().runes.fold(
+    0,
+    (sum, rune) => sum * 31 % 9973 + rune,
   );
+  return _personColors[sum % _personColors.length];
 }
+
+/// [personColor] adjusted to be readable as text.
+Color personTextColor(BuildContext context, String name) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? personColor(name)
+    : Color.lerp(personColor(name), Colors.black, .6)!;
 
 class PeepAvatar extends StatelessWidget {
   const PeepAvatar({
     super.key,
     required this.label,
     this.group = false,
-    this.radius = 25,
+    this.radius = 22,
   });
+
   final String label;
   final bool group;
   final double radius;
+
   @override
-  Widget build(BuildContext context) {
-    const palettes = [
-      (Color(0xffe2eee6), Color(0xff357157)),
-      (Color(0xffeee7dc), Color(0xff8f6741)),
-      (Color(0xffe6e9f4), Color(0xff596696)),
-      (Color(0xfff3e3e5), Color(0xffa16370)),
-    ];
-    final hash = label.runes.fold<int>(0, (sum, rune) => sum + rune);
-    final (background, foreground) = group
-        ? (context.peep.primarySoft, context.peep.accent)
-        : palettes[hash % palettes.length];
-    return CircleAvatar(
-      radius: radius,
-      backgroundColor: background,
-      foregroundColor: foreground,
-      child: group
-          ? const Icon(Icons.groups_outlined)
-          : Text(
-              label.isEmpty ? '?' : label.characters.first.toUpperCase(),
-              style: TextStyle(
-                fontSize: radius * .72,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-    );
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: Container(
+      width: radius * 2,
+      height: radius * 2,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: personColor(label),
+        borderRadius: BorderRadius.circular(group ? radius * .6 : radius),
+      ),
+      child: Text(
+        label.isEmpty ? '?' : label.characters.first.toUpperCase(),
+        textScaler: TextScaler.noScaling,
+        style: TextStyle(
+          color: PeepColors.ink,
+          fontSize: radius * .86,
+          height: 1,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    ),
+  );
+}
+
+/// Peep's character: a round head looking over an edge.
+class PeepMark extends StatelessWidget {
+  const PeepMark({super.key, this.width = 72, this.eyesClosed = false});
+
+  final double width;
+  final bool eyesClosed;
+
+  @override
+  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
+    tween: Tween(end: eyesClosed ? 0 : 1),
+    duration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180),
+    builder: (_, open, _) => CustomPaint(
+      size: Size(width, width * .56),
+      painter: _PeepMarkPainter(open),
+    ),
+  );
+}
+
+class _PeepMarkPainter extends CustomPainter {
+  const _PeepMarkPainter(this.open);
+
+  /// 1 with eyes open, 0 with eyes shut.
+  final double open;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final width = size.width;
+    canvas
+      ..save()
+      ..clipRect(Offset.zero & size)
+      ..drawCircle(
+        Offset(width / 2, width / 2),
+        width / 2,
+        Paint()..color = PeepColors.yellow,
+      );
+    final ink = Paint()..color = PeepColors.ink;
+    for (final side in [-1, 1]) {
+      final center = Offset(width * (.5 + side * .15), width * .32);
+      canvas.drawOval(
+        Rect.fromCenter(
+          center: center,
+          width: width * .13,
+          height: width * (.03 + .16 * open),
+        ),
+        ink,
+      );
+      if (open > .6) {
+        canvas.drawCircle(
+          center + Offset(width * .02, -width * .04),
+          width * .024,
+          Paint()..color = Colors.white,
+        );
+      }
+    }
+    canvas.restore();
   }
+
+  @override
+  bool shouldRepaint(_PeepMarkPainter old) => old.open != open;
+}
+
+/// The character looking over a line, with a short explanation below.
+class PeepEmpty extends StatelessWidget {
+  const PeepEmpty({
+    super.key,
+    required this.title,
+    required this.message,
+    this.action,
+  });
+
+  final String title;
+  final String message;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const PeepMark(),
+          Container(width: 132, height: 2, color: context.peep.ink),
+          const SizedBox(height: 20),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 6),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 300),
+            child: Text(
+              message,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: context.peep.muted),
+            ),
+          ),
+          if (action != null) ...[const SizedBox(height: 18), action!],
+        ],
+      ),
+    ),
+  );
 }

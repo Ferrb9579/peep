@@ -176,7 +176,8 @@ void main() {
     addTearDown(tester.view.reset);
     for (final state in [CallState.outgoing, CallState.incoming]) {
       await tester.pumpWidget(callHarness(state: state));
-      await tester.pumpAndSettle();
+      // The ringing animation never settles.
+      await tester.pump(const Duration(seconds: 1));
       expect(
         find.text(state == CallState.incoming ? 'Incoming call' : 'Ringing…'),
         findsWidgets,

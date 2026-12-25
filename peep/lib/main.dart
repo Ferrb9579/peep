@@ -85,6 +85,10 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
   final _message = TextEditingController();
   final _scroll = ScrollController();
   final _drafts = ConversationDrafts();
+  final _searchRequests = _SearchRequests();
+
+  /// Keeps the open chat's state when the window changes layout.
+  final _chatKey = GlobalKey();
   late final List<StreamSubscription<String>> _subscriptions;
   bool _restoring = true;
   bool _authBusy = false;
@@ -146,6 +150,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
       field.dispose();
     }
     _scroll.dispose();
+    _searchRequests.dispose();
     super.dispose();
   }
 
@@ -267,7 +272,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
             return const Center(child: CircularProgressIndicator());
           }
           if (_controller.session == null) return _account(wide);
-          if (_controller.conversation == null) return _home();
+          if (_controller.conversation == null) return _home(null);
           if (_controller.callState != CallState.idle) return _call();
           final summary = _controller.callSession.summary;
           if (_controller.showCallSummary && summary != null) {
@@ -277,17 +282,17 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
               onCallAgain: _controller.canCall ? _controller.startCall : null,
             );
           }
-          return _chat(wide);
+          return _home(_chat(wide));
         },
       ),
     ),
   );
 
-  Widget _account(bool wide) => SingleChildScrollView(
-    padding: EdgeInsets.all(wide ? 32 : 16),
-    child: Center(
+  Widget _account(bool wide) => Center(
+    child: SingleChildScrollView(
+      padding: EdgeInsets.all(wide ? 32 : 16),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1180),
+        constraints: const BoxConstraints(maxWidth: 480),
         child: AccountScreen(
           signalingController: _server,
           emailController: _email,
@@ -315,7 +320,10 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _home() => MessengerHome(
+  Widget _home(Widget? detail) => MessengerHome(
+    detail: detail,
+    selectedKey:
+        _controller.conversation?.group?.id ?? _controller.conversation?.title,
     signalingController: _server,
     contactController: _contact,
     groupNameController: _groupName,
@@ -399,54 +407,52 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) unawaited(_controller.closeConversation());
       },
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1440),
-          child: Padding(
-            padding: EdgeInsets.all(wide ? 24 : 0),
-            child: Column(
-              children: [
-                ConversationHeader(
-                  room: conversation.title,
-                  peer: conversation.isGroup ? _subtitle(conversation) : '',
-                  statusLabel: statusLabel,
-                  statusColor: statusColor,
-                  encryptionReady: _controller.encryptionReady,
-                  verified: trust?.verified ?? false,
-                  canReconnect: false,
-                  canCall: _controller.canCall,
-                  onBack: () => unawaited(_controller.closeConversation()),
-                  onReconnect: () {},
-                  onStartCall: _controller.startCall,
-                  onMediaSettings: _showMediaSettings,
-                  onSecurity: conversation.isGroup ? null : _showSecurity,
-                ),
-                Expanded(
-                  child: ConversationPanel(
-                    key: ValueKey(conversation.key),
-                    messages: conversation.messages,
-                    scrollController: _scroll,
-                    messageController: _message,
-                    canType: true,
-                    canSend: _controller.canSend,
-                    canAttach: true,
-                    onSend: _send,
-                    onAttach: () => unawaited(_attach()),
-                    attachmentBusy: _attachmentBusy,
-                    typingUser: _controller.typingUser,
-                    queueNotice: _queueNotice(conversation),
-                    banner: keyChanged
-                        ? KeyChangeBanner(
-                            contact: conversation.title,
-                            onReview: _showSecurity,
-                          )
-                        : null,
-                  ),
-                ),
-              ],
+      child: Column(
+        key: _chatKey,
+        children: [
+          ConversationHeader(
+            room: conversation.title,
+            peer: conversation.isGroup ? _subtitle(conversation) : '',
+            statusLabel: statusLabel,
+            statusColor: statusColor,
+            encryptionReady: _controller.encryptionReady,
+            verified: trust?.verified ?? false,
+            canReconnect: false,
+            besideList: wide,
+            group: conversation.isGroup,
+            onSearch: _searchRequests.request,
+            canCall: _controller.canCall,
+            onBack: () => unawaited(_controller.closeConversation()),
+            onReconnect: () {},
+            onStartCall: _controller.startCall,
+            onMediaSettings: _showMediaSettings,
+            onSecurity: conversation.isGroup ? null : _showSecurity,
+          ),
+          Expanded(
+            child: ConversationPanel(
+              key: ValueKey(conversation.key),
+              messages: conversation.messages,
+              scrollController: _scroll,
+              messageController: _message,
+              canType: true,
+              canSend: _controller.canSend,
+              canAttach: true,
+              onSend: _send,
+              onAttach: () => unawaited(_attach()),
+              attachmentBusy: _attachmentBusy,
+              group: conversation.isGroup,
+              searchRequests: _searchRequests,
+              typingUser: _controller.typingUser,
+              queueNotice: _queueNotice(conversation),
+              banner: keyChanged
+                  ? KeyChangeBanner(
+                      contact: conversation.title,
+                      onReview: _showSecurity,
+                    )
+                  : null,
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -477,6 +483,10 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
         ? ('Online', colors.success)
         : ('Offline · messages will be delivered', colors.muted);
   }
+}
+
+class _SearchRequests extends ChangeNotifier {
+  void request() => notifyListeners();
 }
 
 String _defaultSignalingUrl() {

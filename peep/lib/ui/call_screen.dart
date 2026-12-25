@@ -226,7 +226,7 @@ class _CallScreenState extends State<CallScreen> {
         child: Focus(
           autofocus: true,
           child: Material(
-            color: PeepColors.navy,
+            color: PeepColors.callBackground,
             child: SafeArea(
               child: Column(
                 children: [
@@ -244,39 +244,37 @@ class _CallScreenState extends State<CallScreen> {
                             ),
                           )
                         else
-                          const Padding(
-                            padding: EdgeInsets.all(8),
-                            child: Icon(
-                              Icons.call_outlined,
-                              color: PeepColors.mint,
+                          const SizedBox(width: 4),
+                        const SizedBox(width: 4),
+                        // While ringing, the caller fills the screen below.
+                        if (!active)
+                          const Spacer()
+                        else
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  focused?.title ?? widget.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  _status,
+                                  style: const TextStyle(
+                                    color: PeepColors.callMuted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                focused?.title ?? widget.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                _status,
-                                style: const TextStyle(
-                                  color: Color(0xffb5c8cb),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                         if (active &&
                             focused == null &&
                             participants.length > 1)
@@ -287,7 +285,7 @@ class _CallScreenState extends State<CallScreen> {
                               _grid
                                   ? Icons.view_agenda_outlined
                                   : Icons.grid_view_rounded,
-                              color: PeepColors.mint,
+                              color: PeepColors.callMuted,
                             ),
                           ),
                         if (active && MediaQuery.sizeOf(context).width >= 600)
@@ -296,7 +294,7 @@ class _CallScreenState extends State<CallScreen> {
                             onPressed: _showShortcuts,
                             icon: const Icon(
                               Icons.keyboard_outlined,
-                              color: PeepColors.mint,
+                              color: PeepColors.callMuted,
                             ),
                           ),
                         IconButton(
@@ -304,7 +302,7 @@ class _CallScreenState extends State<CallScreen> {
                           onPressed: widget.onMediaSettings,
                           icon: const Icon(
                             Icons.tune_rounded,
-                            color: PeepColors.mint,
+                            color: PeepColors.callMuted,
                           ),
                         ),
                       ],
@@ -321,13 +319,13 @@ class _CallScreenState extends State<CallScreen> {
                             Icon(
                               Icons.mic_off_rounded,
                               size: 14,
-                              color: PeepColors.mint,
+                              color: PeepColors.callMuted,
                             ),
                             SizedBox(width: 6),
                             Text(
                               'Your microphone is off',
                               style: TextStyle(
-                                color: PeepColors.mint,
+                                color: PeepColors.callMuted,
                                 fontSize: 12,
                               ),
                             ),
@@ -348,7 +346,7 @@ class _CallScreenState extends State<CallScreen> {
                                 ? 'Sharing paused · no new frames'
                                 : 'Sharing your screen · ${widget.screenFrameRate} fps · ${widget.screenBitrateKbps} kbps',
                             style: const TextStyle(
-                              color: PeepColors.mint,
+                              color: PeepColors.callMuted,
                               fontSize: 12,
                             ),
                           ),
@@ -359,7 +357,7 @@ class _CallScreenState extends State<CallScreen> {
                             icon: const Icon(Icons.tune_rounded, size: 16),
                             label: const Text('Screen quality'),
                             style: TextButton.styleFrom(
-                              foregroundColor: PeepColors.mint,
+                              foregroundColor: Colors.white,
                             ),
                           ),
                         ],
@@ -497,7 +495,7 @@ class _CallScreenState extends State<CallScreen> {
                 ),
                 TextButton(
                   onPressed: _resetZoom,
-                  style: TextButton.styleFrom(foregroundColor: PeepColors.mint),
+                  style: TextButton.styleFrom(foregroundColor: Colors.white),
                   child: const Text('Reset zoom'),
                 ),
                 IconButton(
@@ -522,46 +520,8 @@ class _CallScreenState extends State<CallScreen> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            decoration: BoxDecoration(
-              color: const Color(0xff28464c),
-              borderRadius: BorderRadius.circular(30),
-            ),
-            child: Text(
-              widget.isGroup ? 'GROUP CALL' : 'PRIVATE CALL',
-              style: const TextStyle(
-                color: PeepColors.mint,
-                fontSize: 11,
-                letterSpacing: 1.4,
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          TweenAnimationBuilder<double>(
-            tween: Tween(begin: .9, end: 1),
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 650),
-            builder: (context, value, child) =>
-                Transform.scale(scale: value, child: child),
-            child: Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: const Color(0xff41636a), width: 2),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x222ce2b3),
-                    blurRadius: 36,
-                    spreadRadius: 8,
-                  ),
-                ],
-              ),
-              child: PeepAvatar(label: widget.title, radius: 44),
-            ),
-          ),
-          const SizedBox(height: 24),
+          _RingingAvatar(label: widget.title, group: widget.isGroup),
+          const SizedBox(height: 28),
           Text(
             widget.title,
             textAlign: TextAlign.center,
@@ -576,7 +536,7 @@ class _CallScreenState extends State<CallScreen> {
           const SizedBox(height: 12),
           Text(
             _status,
-            style: const TextStyle(color: PeepColors.mint, fontSize: 18),
+            style: const TextStyle(color: PeepColors.yellow, fontSize: 17),
           ),
           const SizedBox(height: 8),
           Text(
@@ -586,13 +546,13 @@ class _CallScreenState extends State<CallScreen> {
                 ? 'Setting up audio and connecting participants.'
                 : 'Waiting for ${widget.title} to answer.',
             textAlign: TextAlign.center,
-            style: const TextStyle(color: Color(0xffb5c8cb), height: 1.5),
+            style: const TextStyle(color: PeepColors.callMuted, height: 1.5),
           ),
           if (!incoming) ...[
             const SizedBox(height: 10),
             Text(
               formatCallDuration(DateTime.now().difference(_startedAt)),
-              style: const TextStyle(color: Color(0xff8aa6ac), fontSize: 12),
+              style: const TextStyle(color: PeepColors.callMuted, fontSize: 12),
             ),
           ],
         ],
@@ -603,10 +563,6 @@ class _CallScreenState extends State<CallScreen> {
   Widget _toolbar(bool active, bool incoming) => Container(
     width: double.infinity,
     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-    decoration: const BoxDecoration(
-      color: Color(0xff10252b),
-      border: Border(top: BorderSide(color: Color(0xff29444b))),
-    ),
     child: Wrap(
       alignment: WrapAlignment.center,
       spacing: 8,
@@ -617,13 +573,13 @@ class _CallScreenState extends State<CallScreen> {
                 icon: Icons.call_end_rounded,
                 label: 'Decline',
                 onPressed: widget.onDecline,
-                destructive: true,
+                background: PeepColors.danger,
               ),
               _CallControl(
                 icon: Icons.call_rounded,
                 label: 'Accept',
                 onPressed: widget.onAccept,
-                selected: true,
+                background: PeepColors.answer,
               ),
             ]
           : active
@@ -634,7 +590,7 @@ class _CallScreenState extends State<CallScreen> {
                     : Icons.mic_off_rounded,
                 label: widget.microphoneEnabled ? 'Mute' : 'Unmute',
                 onPressed: widget.onToggleMicrophone,
-                selected: widget.microphoneEnabled,
+                highlighted: !widget.microphoneEnabled,
               ),
               _CallControl(
                 icon: widget.cameraEnabled
@@ -642,7 +598,7 @@ class _CallScreenState extends State<CallScreen> {
                     : Icons.videocam_off_rounded,
                 label: widget.cameraEnabled ? 'Camera off' : 'Camera on',
                 onPressed: widget.onToggleCamera,
-                selected: widget.cameraEnabled,
+                highlighted: widget.cameraEnabled,
               ),
               _CallControl(
                 icon: widget.screenShareEnabled
@@ -652,7 +608,7 @@ class _CallScreenState extends State<CallScreen> {
                     ? 'Stop sharing'
                     : 'Share screen',
                 onPressed: widget.onToggleScreenShare,
-                selected: widget.screenShareEnabled,
+                highlighted: widget.screenShareEnabled,
               ),
               if (widget.screenShareEnabled) ...[
                 _CallControl(
@@ -674,7 +630,7 @@ class _CallScreenState extends State<CallScreen> {
                 icon: Icons.call_end_rounded,
                 label: widget.isGroup ? 'Leave call' : 'End call',
                 onPressed: widget.onEnd,
-                destructive: true,
+                background: PeepColors.danger,
               ),
             ]
           : [
@@ -682,7 +638,7 @@ class _CallScreenState extends State<CallScreen> {
                 icon: Icons.call_end_rounded,
                 label: 'Cancel',
                 onPressed: widget.onEnd,
-                destructive: true,
+                background: PeepColors.danger,
               ),
             ],
     ),
@@ -709,7 +665,7 @@ class CallEndedScreen extends StatelessWidget {
   );
 
   Widget _content(BuildContext context) => Material(
-    color: PeepColors.navy,
+    color: PeepColors.callBackground,
     child: SafeArea(
       child: Center(
         child: SingleChildScrollView(
@@ -719,20 +675,18 @@ class CallEndedScreen extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(
-                  Icons.call_end_rounded,
-                  size: 36,
-                  color: PeepColors.mint,
+                PeepAvatar(
+                  label: summary.title,
+                  radius: 44,
+                  group: summary.group,
                 ),
-                const SizedBox(height: 24),
-                PeepAvatar(label: summary.title, radius: 44),
                 const SizedBox(height: 24),
                 Text(
                   summary.outcome,
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 28,
+                    fontSize: 24,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -741,7 +695,7 @@ class CallEndedScreen extends StatelessWidget {
                   summary.title,
                   textAlign: TextAlign.center,
                   style: const TextStyle(
-                    color: Color(0xffb5c8cb),
+                    color: PeepColors.callMuted,
                     fontSize: 18,
                   ),
                 ),
@@ -750,7 +704,7 @@ class CallEndedScreen extends StatelessWidget {
                   summary.connected
                       ? 'Duration · ${formatCallDuration(summary.duration)}'
                       : 'No conversation took place',
-                  style: const TextStyle(color: PeepColors.mint),
+                  style: const TextStyle(color: PeepColors.callMuted),
                 ),
                 const SizedBox(height: 32),
                 SizedBox(
@@ -766,9 +720,7 @@ class CallEndedScreen extends StatelessWidget {
                   width: double.infinity,
                   child: TextButton(
                     onPressed: onDone,
-                    style: TextButton.styleFrom(
-                      foregroundColor: PeepColors.mint,
-                    ),
+                    style: TextButton.styleFrom(foregroundColor: Colors.white),
                     child: const Text('Back to chat'),
                   ),
                 ),
@@ -804,7 +756,13 @@ class _ParticipantTile extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           ColoredBox(
-            color: const Color(0xff223e46),
+            color: participant.viewType == null
+                ? Color.lerp(
+                    personColor(participant.title),
+                    PeepColors.callBackground,
+                    .8,
+                  )!
+                : PeepColors.callTile,
             child: participant.viewType == null
                 ? Center(
                     child: Column(
@@ -812,15 +770,15 @@ class _ParticipantTile extends StatelessWidget {
                       children: [
                         PeepAvatar(
                           label: participant.title,
-                          radius: local ? 20 : 30,
+                          radius: local ? 26 : 38,
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          local ? 'Camera off' : 'Waiting for video',
+                          local ? 'Camera off' : 'No video',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
-                            color: Color(0xffb5c8cb),
-                            fontSize: 11,
+                            color: PeepColors.callMuted,
+                            fontSize: 13,
                           ),
                         ),
                       ],
@@ -855,8 +813,9 @@ class _ParticipantTile extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 12,
-                      backgroundColor: PeepColors.navy,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      shadows: [Shadow(blurRadius: 6)],
                     ),
                   ),
                 ),
@@ -880,19 +839,89 @@ class _ParticipantTile extends StatelessWidget {
   );
 }
 
+/// The caller's avatar inside rings that spread while the call rings.
+class _RingingAvatar extends StatefulWidget {
+  const _RingingAvatar({required this.label, required this.group});
+
+  final String label;
+  final bool group;
+
+  @override
+  State<_RingingAvatar> createState() => _RingingAvatarState();
+}
+
+class _RingingAvatarState extends State<_RingingAvatar>
+    with SingleTickerProviderStateMixin {
+  late final _rings = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2400),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _rings
+        ..stop()
+        ..value = .3;
+    } else if (!_rings.isAnimating) {
+      unawaited(_rings.repeat());
+    }
+  }
+
+  @override
+  void dispose() {
+    _rings.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: 176,
+    child: Stack(
+      alignment: Alignment.center,
+      children: [
+        for (final offset in [0.0, .5])
+          AnimatedBuilder(
+            animation: _rings,
+            builder: (_, _) {
+              final progress = (_rings.value + offset) % 1;
+              return Container(
+                width: 100 + 76 * progress,
+                height: 100 + 76 * progress,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    width: 2,
+                    color: PeepColors.yellow.withValues(
+                      alpha: .7 * (1 - progress),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        PeepAvatar(label: widget.label, radius: 50, group: widget.group),
+      ],
+    ),
+  );
+}
+
 class _CallControl extends StatelessWidget {
   const _CallControl({
     required this.icon,
     required this.label,
     required this.onPressed,
-    this.selected = false,
-    this.destructive = false,
+    this.highlighted = false,
+    this.background,
   });
   final IconData icon;
   final String label;
   final VoidCallback? onPressed;
-  final bool selected;
-  final bool destructive;
+
+  /// Marks a state that differs from the start of a call.
+  final bool highlighted;
+  final Color? background;
   @override
   Widget build(BuildContext context) => SizedBox(
     width: 80,
@@ -905,18 +934,13 @@ class _CallControl extends StatelessWidget {
             tooltip: label,
             onPressed: onPressed,
             style: IconButton.styleFrom(
-              minimumSize: const Size(54, 54),
-              backgroundColor: destructive
-                  ? PeepColors.danger
-                  : selected
-                  ? PeepColors.mint
-                  : const Color(0xff2c464e),
-              foregroundColor: selected && !destructive
-                  ? PeepColors.navy
+              minimumSize: const Size(56, 56),
+              backgroundColor:
+                  background ??
+                  (highlighted ? Colors.white : PeepColors.callControl),
+              foregroundColor: background == null && highlighted
+                  ? PeepColors.ink
                   : Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(18),
-              ),
             ),
             icon: AnimatedSwitcher(
               duration: peepMotion(context),
@@ -930,7 +954,7 @@ class _CallControl extends StatelessWidget {
           textAlign: TextAlign.center,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Color(0xffc3d2d4), fontSize: 11),
+          style: const TextStyle(color: PeepColors.callMuted, fontSize: 11),
         ),
       ],
     ),

@@ -10,8 +10,12 @@ import 'package:peep/ui/interaction_feedback.dart';
 import 'package:peep/ui/media_settings_sheet.dart';
 import 'package:peep/ui/peep_theme.dart';
 
-Widget _app(Widget child, {bool reducedMotion = false}) => MaterialApp(
-  theme: buildPeepTheme().copyWith(platform: TargetPlatform.linux),
+Widget _app(
+  Widget child, {
+  bool reducedMotion = false,
+  TargetPlatform platform = TargetPlatform.linux,
+}) => MaterialApp(
+  theme: buildPeepTheme().copyWith(platform: platform),
   home: Builder(
     builder: (context) => MediaQuery(
       data: MediaQuery.of(context).copyWith(disableAnimations: reducedMotion),
@@ -376,5 +380,36 @@ void main() {
       Duration.zero,
     );
     expect(tester.takeException(), null);
+  });
+
+  testWidgets('touch opens message actions with a long press', (tester) async {
+    await tester.pumpWidget(
+      _app(
+        ConversationPanel(
+          messages: [
+            ChatMessage(
+              text: 'Hold me',
+              isLocal: false,
+              sentAt: DateTime.now(),
+            ),
+          ],
+          scrollController: scroll,
+          messageController: input,
+          canType: true,
+          canSend: true,
+          canAttach: true,
+          onSend: () {},
+          onAttach: () {},
+        ),
+        platform: TargetPlatform.android,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Message actions'), findsNothing);
+    await tester.longPress(find.text('Hold me'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Quote in reply'));
+    await tester.pumpAndSettle();
+    expect(input.text, startsWith('> Hold me'));
   });
 }

@@ -1,12 +1,11 @@
 {
-    "name": "peep",
-    "short_name": "peep",
+    "name": "Peep",
+    "short_name": "Peep",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#ffffff",
+    "theme_color": "#15161a",
+    "description": "Private messages and calls",
     "prefer_related_applications": false,
     "icons": [
         {

@@ -13,6 +13,7 @@ void main() => runApp(
   MaterialApp(
     title: 'Peep · UI preview',
     theme: buildPeepTheme(),
+    darkTheme: buildPeepTheme(Brightness.dark),
     debugShowCheckedModeBanner: false,
     home: const _Gallery(),
   ),
@@ -55,15 +56,72 @@ class _GalleryState extends State<_Gallery> {
       return null;
     },
   );
+  Widget _chat(DateTime now, bool wide) => Column(
+    children: [
+      ConversationHeader(
+        room: 'Maya',
+        peer: '',
+        statusLabel: 'Online',
+        statusColor: context.peep.success,
+        encryptionReady: true,
+        canReconnect: false,
+        besideList: wide,
+        onBack: () => setState(() => _screen = 'home'),
+        onReconnect: () {},
+        onStartCall: () => setState(() => _screen = 'call'),
+        onMediaSettings: _media,
+      ),
+      Expanded(
+        child: ConversationPanel(
+          messages: [
+            ChatMessage(
+              text: 'Hey! Did you get a chance to look at the weekend plans?',
+              isLocal: false,
+              sentAt: now.subtract(const Duration(minutes: 12)),
+            ),
+            ChatMessage(
+              text: 'I did! That little place by the water looks perfect.',
+              isLocal: true,
+              sentAt: now.subtract(const Duration(minutes: 10)),
+            ),
+            ChatMessage(
+              text: 'A long walk, good coffee, absolutely no agenda.',
+              isLocal: false,
+              sentAt: now.subtract(const Duration(minutes: 8)),
+            ),
+            ChatMessage(
+              text: 'Count me in. Saturday at 10?',
+              isLocal: true,
+              sentAt: now.subtract(const Duration(minutes: 5)),
+            ),
+            ChatMessage(
+              text: 'It’s a plan. I’ll bring the camera.',
+              isLocal: false,
+              sentAt: now.subtract(const Duration(minutes: 4)),
+            ),
+          ],
+          scrollController: _scroll,
+          messageController: _controllers[6],
+          canType: true,
+          canSend: true,
+          canAttach: true,
+          onSend: () => _controllers[6].clear(),
+          onAttach: () {},
+        ),
+      ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
+    final wide = MediaQuery.sizeOf(context).width >= 860;
     final now = DateTime.now();
     final screen = switch (_screen) {
       'account' => Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1180),
+            constraints: const BoxConstraints(maxWidth: 480),
             child: AccountScreen(
               signalingController: _controllers[0],
               emailController: _controllers[1],
@@ -73,67 +131,6 @@ class _GalleryState extends State<_Gallery> {
               onCreateAccount: () {},
               onSignIn: () {},
             ),
-          ),
-        ),
-      ),
-      'chat' => Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1100),
-          child: Column(
-            children: [
-              ConversationHeader(
-                room: 'Maya',
-                peer: 'Direct conversation',
-                statusLabel: 'Connected',
-                statusColor: PeepColors.primary,
-                encryptionReady: true,
-                canReconnect: false,
-                onBack: () => setState(() => _screen = 'home'),
-                onReconnect: () {},
-                onStartCall: () => setState(() => _screen = 'call'),
-                onMediaSettings: _media,
-              ),
-              Expanded(
-                child: ConversationPanel(
-                  messages: [
-                    ChatMessage(
-                      text:
-                          'Hey! Did you get a chance to look at the weekend plans?',
-                      isLocal: false,
-                      sentAt: now.subtract(const Duration(minutes: 12)),
-                    ),
-                    ChatMessage(
-                      text:
-                          'I did! That little place by the water looks perfect.',
-                      isLocal: true,
-                      sentAt: now.subtract(const Duration(minutes: 10)),
-                    ),
-                    ChatMessage(
-                      text: 'A long walk, good coffee, absolutely no agenda.',
-                      isLocal: false,
-                      sentAt: now.subtract(const Duration(minutes: 8)),
-                    ),
-                    ChatMessage(
-                      text: 'Count me in. Saturday at 10?',
-                      isLocal: true,
-                      sentAt: now.subtract(const Duration(minutes: 5)),
-                    ),
-                    ChatMessage(
-                      text: 'It’s a plan. I’ll bring the camera.',
-                      isLocal: false,
-                      sentAt: now.subtract(const Duration(minutes: 4)),
-                    ),
-                  ],
-                  scrollController: _scroll,
-                  messageController: _controllers[6],
-                  canType: true,
-                  canSend: true,
-                  canAttach: true,
-                  onSend: () => _controllers[6].clear(),
-                  onAttach: () {},
-                ),
-              ),
-            ],
           ),
         ),
       ),
@@ -160,6 +157,8 @@ class _GalleryState extends State<_Gallery> {
         onMediaSettings: _media,
       ),
       _ => MessengerHome(
+        detail: _screen == 'chat' ? _chat(now, wide) : null,
+        selectedKey: _screen == 'chat' ? 'Maya' : null,
         signalingController: _controllers[0],
         contactController: _controllers[1],
         groupNameController: _controllers[4],
@@ -233,7 +232,7 @@ class _GalleryState extends State<_Gallery> {
           children: [
             Container(
               height: 38,
-              color: context.peep.primarySoft,
+              color: context.peep.well,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 children: [

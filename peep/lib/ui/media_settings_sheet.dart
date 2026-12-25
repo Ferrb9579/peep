@@ -133,7 +133,7 @@ class _MediaSettingsSheetState extends State<MediaSettingsSheet> {
     padding: const EdgeInsets.only(top: 26, bottom: 16),
     child: Row(
       children: [
-        Icon(icon, size: 20, color: context.peep.accent),
+        Icon(icon, size: 20, color: context.peep.ink),
         const SizedBox(width: 10),
         Flexible(
           child: Text(title, style: Theme.of(context).textTheme.titleMedium),

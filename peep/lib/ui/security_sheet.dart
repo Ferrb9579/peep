@@ -81,11 +81,12 @@ class _SecuritySheetState extends State<SecuritySheet> {
   Widget build(BuildContext context) {
     final colors = context.peep;
     final number = widget.safetyNumber;
+    final digits = number?.split(' ') ?? const [];
     final (icon, accent, title) = _changed
         ? (Icons.gpp_maybe_outlined, colors.warning, 'Security key changed')
         : _verified
-        ? (Icons.verified_user_outlined, colors.accent, 'Verified contact')
-        : (Icons.shield_outlined, colors.accent, 'Encryption details');
+        ? (Icons.verified_user_outlined, colors.success, 'Verified contact')
+        : (Icons.shield_outlined, colors.ink, 'Encryption details');
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -128,37 +129,41 @@ class _SecuritySheetState extends State<SecuritySheet> {
               )
             else ...[
               Text(
-                'SAFETY NUMBER',
-                style: TextStyle(
-                  fontSize: 10,
-                  letterSpacing: 1.4,
-                  fontWeight: FontWeight.w700,
-                  color: colors.muted,
-                ),
+                'Safety number',
+                style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
-                  color: colors.canvas,
+                  color: colors.well,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: colors.border),
                 ),
                 child: Semantics(
                   label: 'Safety number $number',
                   excludeSemantics: true,
-                  child: Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 18,
-                    runSpacing: 10,
+                  child: Column(
                     children: [
-                      for (final group in number.split(' '))
-                        Text(
-                          group,
-                          style: const TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                      // Three rows of four are easy to read out and follow.
+                      for (var row = 0; row < digits.length; row += 4)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              for (final group in digits.skip(row).take(4))
+                                Text(
+                                  group,
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: 1,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                     ],

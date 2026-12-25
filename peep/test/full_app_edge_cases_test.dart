@@ -165,13 +165,13 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Create account'));
+      await tester.tap(find.text('New here? Join Peep'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextFormField).at(0), 'not-an-email');
       await tester.enterText(find.byType(TextFormField).at(1), 'tw');
       await tester.enterText(find.byType(TextFormField).at(2), 'short');
-      await tester.ensureVisible(find.text('Create my account'));
-      await tester.tap(find.text('Create my account'));
+      await tester.ensureVisible(find.text('Create account'));
+      await tester.tap(find.text('Create account'));
       await tester.pumpAndSettle();
       expect(find.text('Enter a valid email address.'), findsOneWidget);
       expect(
@@ -187,8 +187,8 @@ void main() {
       );
       await tester.enterText(find.byType(TextFormField).at(1), 'alice_123');
       await tester.enterText(find.byType(TextFormField).at(2), 'correct horse');
-      await tester.ensureVisible(find.text('Create my account'));
-      await tester.tap(find.text('Create my account'));
+      await tester.ensureVisible(find.text('Create account'));
+      await tester.tap(find.text('Create account'));
       await tester.pump();
       expect(created, 1);
       expect(signedIn, 0);
@@ -215,8 +215,8 @@ void main() {
       await tester.tap(find.text('Connection settings'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextFormField).at(2), 'https://wrong');
-      await tester.ensureVisible(find.text('Sign in securely'));
-      await tester.tap(find.text('Sign in securely'));
+      await tester.ensureVisible(find.text('Sign in'));
+      await tester.tap(find.text('Sign in'));
       await tester.pumpAndSettle();
       expect(
         find.text('Enter a ws:// or wss:// server address.'),
@@ -232,7 +232,7 @@ void main() {
           busy: true,
         ),
       );
-      expect(find.text('Sign in securely'), findsNothing);
+      expect(find.text('Sign in'), findsNothing);
       await tester.tap(find.byType(FilledButton));
       await tester.pump();
       expect(submissions, 0);
@@ -472,8 +472,12 @@ void main() {
         ),
       );
       await tester.tap(find.byTooltip('Connect to start a call'));
-      await tester.tap(find.byTooltip('Reconnect chat'));
-      await tester.tap(find.byTooltip('Call & media quality'));
+      for (final action in ['Reconnect chat', 'Call & media quality']) {
+        await tester.tap(find.byTooltip('Conversation options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+      }
       expect(calls, 0);
       expect(reconnects, 1);
       expect(settings, 1);
@@ -679,7 +683,7 @@ void main() {
         textScale: 1.25,
       ),
     );
-    await tester.tap(find.byTooltip('More options'));
+    await tester.tap(find.byTooltip('New conversation'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('New group'));
     await tester.pumpAndSettle();

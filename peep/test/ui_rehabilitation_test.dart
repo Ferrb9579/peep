@@ -41,7 +41,7 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('Sign in securely'));
+    await tester.tap(find.text('Sign in'));
     await tester.pumpAndSettle();
     expect(submissions, 0);
     expect(find.text('Enter your password.'), findsOneWidget);
@@ -56,8 +56,8 @@ void main() {
     await tester.tap(find.byTooltip('Show password'));
     await tester.pump();
     expect(find.byTooltip('Hide password'), findsOneWidget);
-    await tester.ensureVisible(find.text('Sign in securely'));
-    await tester.tap(find.text('Sign in securely'));
+    await tester.ensureVisible(find.text('Sign in'));
+    await tester.tap(find.text('Sign in'));
     expect(submissions, 1);
     expect(tester.takeException(), isNull);
   });
