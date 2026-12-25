@@ -20,6 +20,7 @@ class InboxWatcher {
           'welcome',
           'mailbox-ready',
           'group-mailbox-ready',
+          'group-changed',
         }.contains(frame['type'])) {
           onActivity();
         }

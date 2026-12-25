@@ -29,9 +29,9 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Peep uses the camera when you enable video during a call.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Peep uses the microphone for voice and video calls.</string>
+	<string>Peep uses the microphone for calls and voice messages.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Peep lets you choose audio and video attachments to send in chats.</string>
+	<string>Peep lets you choose photos and videos to send in chats.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

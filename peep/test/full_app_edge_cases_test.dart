@@ -521,7 +521,7 @@ void main() {
       await tester.pump();
       await tester.tap(find.byTooltip('Queue until connected'));
       expect(queued, 2);
-      await tester.tap(find.byTooltip('Attach audio or video'));
+      await tester.tap(find.byTooltip('Attach a file'));
       expect(queued, 2);
 
       await tester.pumpWidget(

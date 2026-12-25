@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'app/app_lock.dart';
 import 'app/app_preferences.dart';
 import 'app/peep_controller.dart';
 import 'models/appearance.dart';
@@ -10,10 +11,14 @@ import 'models/chat_preferences.dart';
 import 'models/conversation_drafts.dart';
 import 'peer.dart';
 import 'ui/account_screen.dart';
+import 'ui/attachment_view.dart';
 import 'ui/call_screen.dart';
+import 'ui/chat_sheets.dart';
 import 'ui/conversation_screen.dart';
 import 'ui/interaction_feedback.dart';
+import 'ui/lock_screen.dart';
 import 'ui/media_settings_sheet.dart';
+import 'ui/message_bubble.dart';
 import 'ui/messenger_home.dart';
 import 'ui/peep_theme.dart';
 import 'ui/schedule_sheet.dart';
@@ -34,7 +39,12 @@ class MainApp extends StatefulWidget {
 
 class _MainAppState extends State<MainApp> {
   final _preferences = AppPreferences();
+  final _lock = AppLock();
+  final _shell = GlobalKey<_PeepShellState>();
   Appearance _appearance = const Appearance();
+
+  /// False until it is known whether a PIN is needed.
+  bool _ready = false;
 
   @override
   void initState() {
@@ -44,6 +54,22 @@ class _MainAppState extends State<MainApp> {
         if (mounted) setState(() => _appearance = appearance);
       }, onError: (_) {}),
     );
+    unawaited(
+      _lock.load().onError((_, _) {}).whenComplete(() {
+        if (mounted) setState(() => _ready = true);
+      }),
+    );
+  }
+
+  @override
+  void dispose() {
+    _lock.dispose();
+    super.dispose();
+  }
+
+  Future<void> _signOutForgotten() async {
+    await _shell.currentState?.signOutForgotten();
+    await _lock.reset();
   }
 
   void _setAppearance(Appearance appearance) {
@@ -58,7 +84,34 @@ class _MainAppState extends State<MainApp> {
     theme: buildPeepTheme(Brightness.light, _appearance),
     darkTheme: buildPeepTheme(Brightness.dark, _appearance),
     themeMode: _appearance.themeMode,
-    home: PeepShell(appearance: _appearance, onAppearance: _setAppearance),
+    // Above the navigator, so that dialogs and sheets are covered as well.
+    builder: (context, child) => ListenableBuilder(
+      listenable: _lock,
+      child: child,
+      builder: (context, child) {
+        final hidden = _lock.locked || !_ready;
+        return Stack(
+          children: [
+            Offstage(
+              offstage: hidden,
+              child: ExcludeFocus(excluding: hidden, child: child!),
+            ),
+            if (_lock.locked)
+              Positioned.fill(
+                child: Overlay.wrap(
+                  child: LockScreen(lock: _lock, onSignOut: _signOutForgotten),
+                ),
+              ),
+          ],
+        );
+      },
+    ),
+    home: PeepShell(
+      key: _shell,
+      lock: _lock,
+      appearance: _appearance,
+      onAppearance: _setAppearance,
+    ),
   );
 }
 
@@ -66,10 +119,12 @@ class _MainAppState extends State<MainApp> {
 class PeepShell extends StatefulWidget {
   const PeepShell({
     super.key,
+    required this.lock,
     required this.appearance,
     required this.onAppearance,
   });
 
+  final AppLock lock;
   final Appearance appearance;
   final ValueChanged<Appearance> onAppearance;
 
@@ -97,6 +152,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
   bool _restoring = true;
   bool _authBusy = false;
   bool _attachmentBusy = false;
+  ChatMessage? _replyTo;
   String? _authError;
   String? _pendingContact;
   String? _openKey;
@@ -162,14 +218,27 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) =>
-      _controller.setForeground(state == AppLifecycleState.resumed);
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _controller.setForeground(state == AppLifecycleState.resumed);
+    // Losing the focus alone, as for a permission question, does not count.
+    if (state == AppLifecycleState.resumed) {
+      widget.lock.setForeground(true);
+    } else if (state != AppLifecycleState.inactive) {
+      widget.lock.setForeground(false);
+    }
+  }
+
+  Future<void> signOutForgotten() async {
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    await _controller.signOut();
+  }
 
   void _controllerChanged() {
     if (!mounted) return;
     final key = _controller.conversation?.key;
     if (key != _openKey) {
       _openKey = key;
+      _replyTo = null;
       if (_controller.session == null) {
         _drafts.clear(_message);
       } else {
@@ -223,8 +292,14 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
   void _send() {
     final text = _message.text.trim();
     if (text.isEmpty) return;
-    _controller.sendText(text);
+    _controller.sendText(text, replyTo: _takeReply());
     _message.clear();
+  }
+
+  ChatMessage? _takeReply() {
+    final reply = _replyTo;
+    if (reply != null) setState(() => _replyTo = null);
+    return reply;
   }
 
   Future<void> _schedule() async {
@@ -233,7 +308,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     final text = _message.text.trim();
     if (!mounted || at == null || text.isEmpty) return;
     if (_controller.conversation != target) return;
-    _controller.scheduleText(text, at);
+    _controller.sendText(text, at: at, replyTo: _takeReply());
     _message.clear();
     _showNotice('Scheduled for ${describeMoment(context, at)}');
   }
@@ -247,16 +322,128 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     ),
   );
 
-  Future<void> _attach() async {
+  Future<void> _attach({bool media = false}) async {
     if (_attachmentBusy) return;
+    final target = _controller.conversation;
     setState(() => _attachmentBusy = true);
     try {
-      await _controller.sendAttachment();
+      final attachment = await pickAttachment(media: media);
+      if (!mounted || attachment == null) return;
+      final now = await previewAttachment(context, attachment);
+      if (!mounted || now == null) return;
+      final at = now ? null : await pickScheduleTime(context);
+      if (!mounted || (!now && at == null)) return;
+      if (_controller.conversation != target) {
+        return _showNotice('The chat was closed, so nothing was sent.');
+      }
+      _controller.sendAttachment(attachment, at: at, replyTo: _takeReply());
+      if (at != null) {
+        _showNotice('Scheduled for ${describeMoment(context, at)}');
+      }
     } catch (error) {
       _showNotice(readableError(error));
     } finally {
       if (mounted) setState(() => _attachmentBusy = false);
     }
+  }
+
+  Future<void> _forward(ChatMessage message) async {
+    final target = await pickForwardTarget(
+      context,
+      contacts: [
+        for (final entry in _controller.chatEntries)
+          if (!_controller.blocked.contains(entry.contactUsername))
+            entry.contactUsername,
+      ],
+      groups: _controller.groups,
+    );
+    if (target == null) return;
+    await _controller.forward(
+      message,
+      contact: target.contact,
+      group: target.group,
+    );
+  }
+
+  void _showTimer() => unawaited(
+    showTimerSheet(
+      context,
+      chosen: _controller.keepFor,
+      onChosen: _controller.setKeepFor,
+    ),
+  );
+
+  void _showGroup() => unawaited(
+    showGroupInfo(
+      context,
+      changes: _controller,
+      group: () => _controller.conversation?.group,
+      username: _controller.session!.username,
+      onRename: _controller.renameGroup,
+      onAdd: _controller.addGroupMembers,
+      onRemove: _controller.removeGroupMember,
+      onLeave: () {
+        final group = _controller.conversation?.group;
+        if (group != null) unawaited(_leave(group));
+      },
+    ),
+  );
+
+  Future<void> _leave(GroupSummary group) async {
+    if (await confirmAction(
+      context,
+      title: 'Leave ${group.name}?',
+      message: 'Its messages are also erased from this device.',
+      action: 'Leave',
+    )) {
+      await _controller.leaveGroup(group);
+    }
+  }
+
+  Future<void> _block(String contact) async {
+    if (await confirmAction(
+      context,
+      title: 'Block $contact?',
+      message:
+          'They will not be able to message or call you, and are not told '
+          'about it. What they send meanwhile is lost.',
+      action: 'Block',
+    )) {
+      await _controller.setBlocked(contact, true);
+    }
+  }
+
+  Future<void> _deleteChat(String chat, {required bool group}) async {
+    if (await confirmAction(
+      context,
+      title: group ? 'Clear messages?' : 'Delete this chat?',
+      message:
+          'All of its messages are erased from this device. Others keep '
+          'their copies.',
+      action: group ? 'Clear' : 'Delete',
+    )) {
+      await _controller.deleteChat(chat);
+    }
+  }
+
+  /// What can be done to a chat from the list and from its own menu.
+  Map<String, VoidCallback> _chatActions(String chat) {
+    final group = _controller.groups
+        .where((group) => 'group:${group.id}' == chat)
+        .firstOrNull;
+    if (chat.startsWith('group:')) {
+      return {
+        'Clear messages': () => _deleteChat(chat, group: true),
+        if (group != null) 'Leave group': () => _leave(group),
+      };
+    }
+    return {
+      _controller.blocked.contains(chat) ? 'Unblock' : 'Block': () =>
+          _controller.blocked.contains(chat)
+          ? _controller.setBlocked(chat, false)
+          : _block(chat),
+      'Delete chat': () => _deleteChat(chat, group: false),
+    };
   }
 
   void _showMediaSettings({bool screenOnly = false}) => unawaited(
@@ -391,6 +578,33 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
         return readableError(error);
       }
     },
+    chatActions: _chatActions,
+    onSearchMessages: _controller.search,
+    onOpenFound: (found) => unawaited(_controller.openFound(found)),
+    nameOf: _controller.nameOf,
+    onShowStarred: () => unawaited(
+      showStarredMessages(
+        context,
+        messages: _controller.starred(),
+        nameOf: _controller.nameOf,
+        onOpen: (found) => unawaited(_controller.openFound(found)),
+      ),
+    ),
+    onShowBlocked: () => unawaited(
+      showBlockedPeople(
+        context,
+        changes: _controller,
+        blocked: () => _controller.blocked,
+        onUnblock: (contact) =>
+            unawaited(_controller.setBlocked(contact, false)),
+      ),
+    ),
+    appLockEnabled: widget.lock.enabled,
+    onAppLock: () => unawaited(
+      showAppLockDialog(context, widget.lock).then((_) {
+        if (mounted) setState(() {});
+      }),
+    ),
     onServerChanged: () => unawaited(_controller.changeServer(_serverUri)),
   );
 
@@ -400,7 +614,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
       isGroup: conversation.isGroup,
       startedAt: _controller.callSession.startedAt,
       connectedAt: _controller.callSession.connectedAt,
-      title: conversation.title,
+      title: conversation.name,
       subtitle: _subtitle(conversation),
       callState: _controller.callState,
       connected: _controller.canCall,
@@ -425,6 +639,18 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     );
   }
 
+  void _toggleArchived(String chat) {
+    final chosen = _controller.chatPreferences;
+    unawaited(
+      _controller.setChatPreferences(
+        chosen.copyWith(archived: toggled(chosen.archived, chat)),
+      ),
+    );
+    if (!chosen.archived.contains(chat)) {
+      unawaited(_controller.closeConversation());
+    }
+  }
+
   void _togglePinned(String chat) {
     final chosen = _controller.chatPreferences;
     unawaited(
@@ -447,9 +673,9 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
     final conversation = _controller.conversation!;
     final trust = _controller.contactTrust;
     final keyChanged = trust?.changed ?? false;
-    final chatKey = conversation.isGroup
-        ? conversation.key
-        : conversation.title;
+    final chatKey = conversation.chat;
+    final blocked = _controller.blocked.contains(chatKey);
+    final reply = _replyTo;
     final (statusLabel, statusColor) = _status(conversation);
     return PopScope(
       canPop: false,
@@ -460,7 +686,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
         key: _chatKey,
         children: [
           ConversationHeader(
-            room: conversation.title,
+            room: conversation.name,
             peer: conversation.isGroup ? _subtitle(conversation) : '',
             statusLabel: statusLabel,
             statusColor: statusColor,
@@ -474,7 +700,17 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
             muted: _controller.chatPreferences.muted.contains(chatKey),
             onTogglePin: () => _togglePinned(chatKey),
             onToggleMute: () => _toggleMuted(chatKey),
-            canCall: _controller.canCall,
+            menu: {
+              if (conversation.isGroup) 'Group members': _showGroup,
+              'Disappearing messages': _showTimer,
+              _controller.chatPreferences.archived.contains(chatKey)
+                  ? 'Unarchive chat'
+                  : 'Archive chat': () =>
+                  _toggleArchived(chatKey),
+              ..._chatActions(chatKey),
+            },
+            onDetails: conversation.isGroup ? _showGroup : null,
+            canCall: _controller.canCall && !blocked,
             onBack: () => unawaited(_controller.closeConversation()),
             onReconnect: () {},
             onStartCall: _controller.startCall,
@@ -489,22 +725,47 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
               scheduledCount: conversation.scheduled.length,
               onSchedule: () => unawaited(_schedule()),
               onShowScheduled: _showScheduled,
-              onReact: _controller.react,
-              onEdit: _controller.editMessage,
-              onDelete: _controller.deleteMessage,
+              actions: MessageActions(
+                onReply: blocked
+                    ? null
+                    : (message) => setState(() => _replyTo = message),
+                onReact: blocked ? null : _controller.react,
+                onForward: (message) => unawaited(_forward(message)),
+                onStar: _controller.star,
+                onEdit: blocked ? null : _controller.editMessage,
+                onDelete: _controller.deleteMessage,
+                onShowQuoted: _controller.reveal,
+              ),
+              replyTo: reply,
+              replyAuthor: reply == null
+                  ? ''
+                  : reply.isLocal
+                  ? 'You'
+                  : _controller.authorOf(reply),
+              onCancelReply: () => setState(() => _replyTo = null),
+              keepFor: _controller.keepFor,
+              reveal: _controller.revealed,
               scrollController: _scroll,
               messageController: _message,
-              canType: true,
+              canType: !blocked,
               canSend: _controller.canSend,
-              canAttach: true,
+              canAttach: !blocked,
               onSend: _send,
               onAttach: () => unawaited(_attach()),
+              onAttachMedia: () => unawaited(_attach(media: true)),
+              onVoice: (voice) =>
+                  _controller.sendAttachment(voice, replyTo: _takeReply()),
               attachmentBusy: _attachmentBusy,
               group: conversation.isGroup,
               searchRequests: _searchRequests,
               typingUser: _controller.typingUser,
               queueNotice: _queueNotice(conversation),
-              banner: keyChanged
+              banner: blocked
+                  ? BlockedBanner(
+                      contact: chatKey,
+                      onUnblock: () => _controller.setBlocked(chatKey, false),
+                    )
+                  : keyChanged
                   ? KeyChangeBanner(
                       contact: conversation.title,
                       onReview: _showSecurity,
@@ -519,7 +780,7 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
 
   String _subtitle(OpenConversation conversation) =>
       switch (conversation.group) {
-        final group? => '${group.members.length} members',
+        final group? => group.memberCount,
         null => 'Direct message',
       };
 
@@ -535,6 +796,9 @@ class _PeepShellState extends State<PeepShell> with WidgetsBindingObserver {
 
   (String, Color) _status(OpenConversation conversation) {
     final colors = context.peep;
+    if (_controller.blocked.contains(conversation.chat)) {
+      return ('Blocked', colors.muted);
+    }
     if (!_controller.online && !_controller.contactPresent) {
       return ('Connecting…', colors.warning);
     }

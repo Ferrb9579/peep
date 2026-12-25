@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/appearance.dart';
+import '../models/call_session.dart';
 import '../models/chat_preferences.dart';
 import '../models/peer_models.dart';
 import '../storage/encrypted_store.dart';
@@ -17,6 +18,7 @@ class AppPreferences {
 
   /// Held only the theme mode, before other choices existed.
   static const _themeKey = 'peep:theme-mode';
+  static const _callsKey = 'peep:calls:';
   static const _chatsKey = 'peep:chat-preferences:';
 
   final SecretStore _secrets;
@@ -65,6 +67,24 @@ class AppPreferences {
     String username,
     ChatPreferences preferences,
   ) => _secrets.write('$_chatsKey$username', jsonEncode(preferences.toJson()));
+
+  static const _callsKept = 100;
+
+  Future<List<CallHistoryEntry>> loadCalls(String username) async =>
+      switch (_decode(await _secrets.read('$_callsKey$username') ?? '{}')) {
+        {'calls': final List<dynamic> calls} => [
+          for (final call in calls) ?CallHistoryEntry.tryParse(call),
+        ],
+        _ => const [],
+      };
+
+  Future<void> saveCalls(String username, List<CallHistoryEntry> calls) =>
+      _secrets.write(
+        '$_callsKey$username',
+        jsonEncode({
+          'calls': [for (final call in calls.take(_callsKept)) call.toJson()],
+        }),
+      );
 
   static Map<String, dynamic> _decode(String stored) {
     try {

@@ -25,20 +25,14 @@ void main() {
       );
     },
   );
-  test(
-    'accepts valid media MIME types and rejects unrelated or malformed ones',
-    () {
-      expect(isSupportedAttachmentMimeType('audio/wav'), isTrue);
-      expect(isSupportedAttachmentMimeType('video/webm'), isTrue);
-      expect(isSupportedAttachmentMimeType('VIDEO/MP4; codecs=avc1'), isTrue);
-      expect(
-        isSupportedAttachmentMimeType('application/octet-stream'),
-        isFalse,
-      );
-      expect(isSupportedAttachmentMimeType('audio/'), isFalse);
-      expect(isSupportedAttachmentMimeType('audio/invalid mime'), isFalse);
-    },
-  );
+  test('accepts well-formed MIME types only', () {
+    expect(isSupportedAttachmentMimeType('audio/wav'), isTrue);
+    expect(isSupportedAttachmentMimeType('video/webm'), isTrue);
+    expect(isSupportedAttachmentMimeType('VIDEO/MP4; codecs=avc1'), isTrue);
+    expect(isSupportedAttachmentMimeType('application/octet-stream'), isTrue);
+    expect(isSupportedAttachmentMimeType('audio/'), isFalse);
+    expect(isSupportedAttachmentMimeType('audio/invalid mime'), isFalse);
+  });
 
   test('rejects empty and over-limit attachments with readable errors', () {
     expect(
@@ -72,14 +66,14 @@ void main() {
     expect(
       () => validateAttachmentMetadata(
         name: 'notes.txt',
-        mimeType: 'text/plain',
+        mimeType: 'not a type',
         size: 8,
       ),
       throwsA(
         isA<StateError>().having(
           (error) => error.message,
           'message',
-          contains('audio or video'),
+          contains('invalid type'),
         ),
       ),
     );

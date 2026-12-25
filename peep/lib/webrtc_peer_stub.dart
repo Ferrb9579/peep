@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
@@ -36,7 +37,14 @@ Future<void> cacheNotificationKey(
   required bool confirmed,
 }) async {}
 
-Future<AttachmentData?> pickAttachment() async => null;
+Future<AttachmentData?> pickAttachment({bool media = false}) async => null;
+
+Future<bool> saveAttachment(AttachmentData attachment) async => false;
+
+Future<String> recordingPath(String extension) async => '';
+
+Future<(Uint8List, String?)> takeRecording(String path) async =>
+    (Uint8List(0), null);
 
 AttachmentData registerAttachment(AttachmentData attachment) => attachment;
 

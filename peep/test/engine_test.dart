@@ -127,7 +127,8 @@ class _Device {
       registerAttachment: (attachment) => attachment,
       history: const [],
       groupId: group.id,
-      groupKey: await GroupKeys(api: api, vault: vault).load(group),
+      keys: await GroupKeys(api: api, vault: vault).load(group),
+      reloadKeys: () => GroupKeys(api: api, vault: vault).load(group),
       onConferenceRefresh: () {},
     )..open();
     screen.messenger = messenger;
@@ -484,6 +485,115 @@ void main() {
         // A fresh install must not replace the key everyone else uses.
         final fresh = await alice.reinstalled();
         await expectLater(fresh.openGroup(group), throwsStateError);
+      });
+
+      test('disappearing messages and replies say so to the other', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final a = await alice.chatWith(bob);
+        final b = await bob.chatWith(alice);
+        a.messenger
+          ..sendEvent(const ChatEvent(ChatEventKind.timer, value: '3600'))
+          ..keepFor = const Duration(hours: 1)
+          ..sendText(
+            'burn after reading',
+            replyTo: const Quote(id: 'q', author: 'bob', text: 'Send it'),
+            forwarded: true,
+          );
+        await _until(() => b.texts.length == 1, 'message');
+        expect(b.events.single.$1.kind, ChatEventKind.timer);
+        expect(b.events.single.$1.value, '3600');
+        final got = b.messages.single;
+        expect(got.keepFor, const Duration(hours: 1));
+        final left = got.expiresAt!.difference(DateTime.now());
+        expect(left.inMinutes, inInclusiveRange(58, 60));
+        expect(got.replyTo!.text, 'Send it');
+        expect(got.forwarded, isTrue);
+      });
+
+      test('a scheduled attachment arrives whole and on time', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final a = await alice.chatWith(bob);
+        final b = await bob.chatWith(alice);
+        await _until(() => a.messenger.socketOpen, 'socket');
+        final file = AttachmentData.fromBytes(
+          name: 'plans.pdf',
+          mimeType: 'application/pdf',
+          bytes: Uint8List.fromList(List.generate(300000, (i) => i % 251)),
+        );
+        final at = DateTime.now().add(const Duration(seconds: 3));
+        a.messenger.sendAttachment(file, at: at);
+        await _until(
+          () => a.messages.single.status == MessageStatus.sent,
+          'stored',
+        );
+        expect(b.messages, isEmpty);
+        await _until(() => b.messages.isNotEmpty, 'delivery');
+        expect(DateTime.now().isBefore(at), isFalse);
+        expect(b.messages.single.attachment!.bytes, file.bytes);
+        expect(b.messages.single.attachment!.mimeType, 'application/pdf');
+        expect((await bob.api.listMailbox()).length, lessThanOrEqualTo(1));
+      });
+
+      test('a member who left cannot read what is written next', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        final carol = await join('carol');
+        var group = await alice.api.createGroup(
+          name: 'Trip',
+          members: [bob.name, carol.name],
+        );
+        final aliceKeys = GroupKeys(api: alice.api, vault: alice.vault);
+        final before = await aliceKeys.create(group);
+        final carolRing = await GroupKeys(
+          api: carol.api,
+          vault: carol.vault,
+        ).load(group);
+        final b = await bob.openGroup(group);
+        await alice.api.removeGroupMember(group.id, carol.name);
+        group = (await alice.api.listGroups()).single;
+        expect(group.members, isNot(contains(carol.name)));
+        await aliceKeys.maintain(group);
+        final after = (await alice.vault.groupKeys(group.id))!;
+        expect(after.epoch, before.epoch + 1);
+        expect(after.keys, hasLength(2));
+        expect(
+          carolRing.keys.map(GroupKeyRing.idOf),
+          isNot(contains(GroupKeyRing.idOf(after.current))),
+        );
+
+        // Bob's open chat fetches the new key when it first needs it.
+        final a = await alice.openGroup(group);
+        a.messenger.sendText('just us now');
+        await _until(() => b.texts.contains('just us now'), 'new key');
+        b.messenger.sendText('good');
+        await _until(() => a.texts.contains('good'), 'answer');
+        await expectLater(carol.openGroup(group), completes);
+        expect(await carol.api.listGroups(), isEmpty);
+      });
+
+      test('blocked people cannot get through', () async {
+        final alice = await join('alice');
+        final bob = await join('bob');
+        await bob.api.setBlocked(alice.name, true);
+        expect(await bob.api.listBlocked(), {alice.name});
+        final a = await alice.chatWith(bob);
+        a.messenger.sendText('hello?');
+        await _until(
+          () => a.messages.single.status == MessageStatus.sent,
+          'looks sent',
+        );
+        expect(await bob.api.listMailbox(), isEmpty);
+        await bob.api.setBlocked(alice.name, false);
+        a.messenger.sendText('now?');
+        await _until(
+          () => a.messages.last.status == MessageStatus.sent,
+          'stored',
+        );
+        final b = await bob.chatWith(alice);
+        await _until(() => b.texts.isNotEmpty, 'message');
+        expect(b.texts, ['now?']);
       });
 
       test('the inbox notices new messages and an ended session', () async {

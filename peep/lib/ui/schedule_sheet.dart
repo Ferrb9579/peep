@@ -3,14 +3,12 @@ import 'package:flutter/material.dart';
 import '../peer.dart';
 import 'interaction_feedback.dart';
 import 'peep_theme.dart';
+import 'time_format.dart';
 
 /// Today, tomorrow or a date, followed by the time.
 String describeMoment(BuildContext context, DateTime moment) {
   final localizations = MaterialLocalizations.of(context);
-  final time = localizations.formatTimeOfDay(
-    TimeOfDay.fromDateTime(moment),
-    alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-  );
+  final time = clockTime(context, moment);
   final now = DateTime.now();
   final days = DateUtils.dateOnly(
     moment,
@@ -58,10 +56,21 @@ Future<DateTime?> pickScheduleTime(BuildContext context) =>
             ),
             for (final (label, moment) in scheduleSuggestions(DateTime.now()))
               ListTile(
-                title: Text(label),
-                trailing: Text(
-                  describeMoment(context, moment),
-                  style: TextStyle(color: context.peep.muted),
+                title: Row(
+                  children: [
+                    Expanded(child: Text(label)),
+                    const SizedBox(width: 12),
+                    // Wraps when large text leaves too little room.
+                    Flexible(
+                      child: Text(
+                        describeMoment(context, moment),
+                        textAlign: TextAlign.end,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: context.peep.muted,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 onTap: () => Navigator.of(context).pop(moment),
               ),
@@ -149,8 +158,12 @@ Future<void> showScheduledMessages(
             for (final message in waiting)
               ListTile(
                 key: ValueKey(message.id),
+                contentPadding: const EdgeInsets.only(left: 16, right: 4),
+                leading: message.attachment == null
+                    ? null
+                    : const Icon(Icons.attach_file_rounded),
                 title: Text(
-                  message.text,
+                  message.summary,
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),

@@ -1,11 +1,18 @@
 // Development gallery: sample conversations never enter the production app.
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:peep/app/app_lock.dart';
+import 'package:peep/models/call_session.dart';
+import 'package:peep/models/chat_preferences.dart';
 import 'package:peep/peer.dart';
 import 'package:peep/media/media_settings.dart';
 import 'package:peep/ui/account_screen.dart';
 import 'package:peep/ui/call_screen.dart';
 import 'package:peep/ui/conversation_screen.dart';
+import 'package:peep/ui/lock_screen.dart';
 import 'package:peep/ui/media_settings_sheet.dart';
+import 'package:peep/ui/message_bubble.dart';
 import 'package:peep/ui/messenger_home.dart';
 import 'package:peep/ui/peep_theme.dart';
 
@@ -65,6 +72,63 @@ class _GalleryState extends State<_Gallery> {
       return null;
     },
   );
+
+  /// One of everything a message can carry.
+  List<ChatMessage> _variety(DateTime now) => [
+    ChatMessage(
+      text: 'You set new messages to disappear after 1 week',
+      isLocal: true,
+      sentAt: now.subtract(const Duration(minutes: 30)),
+      notice: true,
+    ),
+    ChatMessage(
+      id: 'question',
+      text: 'Did you *book* the table? https://example.com/harbour',
+      isLocal: false,
+      sentAt: now.subtract(const Duration(minutes: 20)),
+      keepFor: const Duration(days: 7),
+      starred: true,
+    ),
+    ChatMessage(
+      id: 'answer',
+      text: 'Yes, for ~six~ seven!',
+      isLocal: true,
+      status: MessageStatus.read,
+      sentAt: now.subtract(const Duration(minutes: 12)),
+      keepFor: const Duration(days: 7),
+      replyTo: const Quote(
+        id: 'question',
+        author: 'Maya',
+        text: 'Did you *book* the table? https://example.com/harbour',
+      ),
+      reactions: const {'Maya': '🎉'},
+    ),
+    ChatMessage(
+      id: 'file',
+      text: 'Menu.pdf',
+      isLocal: false,
+      sentAt: now.subtract(const Duration(minutes: 3)),
+      forwarded: true,
+      attachment: AttachmentData.fromBytes(
+        name: 'Menu.pdf',
+        mimeType: 'application/pdf',
+        bytes: Uint8List(48000),
+      ),
+    ),
+    ChatMessage(
+      id: 'sent file',
+      text: 'Directions.txt',
+      isLocal: true,
+      status: MessageStatus.delivered,
+      sentAt: now.subtract(const Duration(minutes: 2)),
+      attachment: AttachmentData.fromBytes(
+        name: 'Directions.txt',
+        mimeType: 'text/plain',
+        bytes: Uint8List(900),
+      ),
+    ),
+  ];
+
   Widget _chat(DateTime now, bool wide) => Column(
     children: [
       ConversationHeader(
@@ -82,33 +146,56 @@ class _GalleryState extends State<_Gallery> {
       ),
       Expanded(
         child: ConversationPanel(
-          messages: [
-            ChatMessage(
-              text: 'Hey! Did you get a chance to look at the weekend plans?',
-              isLocal: false,
-              sentAt: now.subtract(const Duration(minutes: 12)),
-            ),
-            ChatMessage(
-              text: 'I did! That little place by the water looks perfect.',
-              isLocal: true,
-              sentAt: now.subtract(const Duration(minutes: 10)),
-            ),
-            ChatMessage(
-              text: 'A long walk, good coffee, absolutely no agenda.',
-              isLocal: false,
-              sentAt: now.subtract(const Duration(minutes: 8)),
-            ),
-            ChatMessage(
-              text: 'Count me in. Saturday at 10?',
-              isLocal: true,
-              sentAt: now.subtract(const Duration(minutes: 5)),
-            ),
-            ChatMessage(
-              text: 'It’s a plan. I’ll bring the camera.',
-              isLocal: false,
-              sentAt: now.subtract(const Duration(minutes: 4)),
-            ),
-          ],
+          username: 'jordan',
+          scheduledCount: _screen == 'details' ? 2 : 0,
+          onSchedule: () {},
+          onShowScheduled: () {},
+          onVoice: (_) {},
+          onAttachMedia: () {},
+          actions: MessageActions(
+            onReply: (_) {},
+            onReact: (_, _) {},
+            onForward: (_) {},
+            onStar: (_) {},
+            onEdit: (_, _) {},
+            onDelete: (_, {required forEveryone}) {},
+            onShowQuoted: (_) {},
+          ),
+          keepFor: _screen == 'details' ? const Duration(days: 7) : null,
+          replyTo: _screen == 'details' ? _variety(now)[1] : null,
+          replyAuthor: 'Maya',
+          onCancelReply: () {},
+          messages: _screen == 'details'
+              ? _variety(now)
+              : [
+                  ChatMessage(
+                    text:
+                        'Hey! Did you get a chance to look at the weekend plans?',
+                    isLocal: false,
+                    sentAt: now.subtract(const Duration(minutes: 12)),
+                  ),
+                  ChatMessage(
+                    text:
+                        'I did! That little place by the water looks perfect.',
+                    isLocal: true,
+                    sentAt: now.subtract(const Duration(minutes: 10)),
+                  ),
+                  ChatMessage(
+                    text: 'A long walk, good coffee, absolutely no agenda.',
+                    isLocal: false,
+                    sentAt: now.subtract(const Duration(minutes: 8)),
+                  ),
+                  ChatMessage(
+                    text: 'Count me in. Saturday at 10?',
+                    isLocal: true,
+                    sentAt: now.subtract(const Duration(minutes: 5)),
+                  ),
+                  ChatMessage(
+                    text: 'It’s a plan. I’ll bring the camera.',
+                    isLocal: false,
+                    sentAt: now.subtract(const Duration(minutes: 4)),
+                  ),
+                ],
           scrollController: _scroll,
           messageController: _controllers[6],
           canType: true,
@@ -125,7 +212,9 @@ class _GalleryState extends State<_Gallery> {
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).width >= 860;
     final now = DateTime.now();
+    final chatting = _screen == 'chat' || _screen == 'details';
     final screen = switch (_screen) {
+      'lock' => LockScreen(lock: AppLock(), onSignOut: () async {}),
       'account' => Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
@@ -166,8 +255,8 @@ class _GalleryState extends State<_Gallery> {
         onMediaSettings: _media,
       ),
       _ => MessengerHome(
-        detail: _screen == 'chat' ? _chat(now, wide) : null,
-        selectedKey: _screen == 'chat' ? 'Maya' : null,
+        detail: chatting ? _chat(now, wide) : null,
+        selectedKey: chatting ? 'Maya' : null,
         signalingController: _controllers[0],
         contactController: _controllers[1],
         groupNameController: _controllers[4],
@@ -231,6 +320,17 @@ class _GalleryState extends State<_Gallery> {
         onOpenGroup: (_) => setState(() => _screen = 'chat'),
         onRefreshGroups: () async {},
         onSignOut: () => setState(() => _screen = 'account'),
+        preferences: const ChatPreferences(
+          pinned: {'Maya'},
+          muted: {'Alex'},
+          archived: {'Ellie'},
+        ),
+        onPreferences: (_) {},
+        onAppearance: (_) {},
+        onShowStarred: () {},
+        onShowBlocked: () {},
+        onAppLock: () {},
+        onChangePassword: (_, _) async => null,
         logs: const ['Preview connection ready'],
         onMediaSettings: _media,
       ),
@@ -246,17 +346,26 @@ class _GalleryState extends State<_Gallery> {
                 scrollDirection: Axis.horizontal,
                 children: [
                   const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    child: Text(
-                      'UI PREVIEW',
-                      style: TextStyle(
-                        fontSize: 10,
-                        letterSpacing: 1.2,
-                        fontWeight: FontWeight.w700,
+                    padding: EdgeInsets.symmetric(horizontal: 16),
+                    child: Center(
+                      child: Text(
+                        'UI PREVIEW',
+                        style: TextStyle(
+                          fontSize: 10,
+                          letterSpacing: 1.2,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                   ),
-                  for (final screen in ['home', 'account', 'chat', 'call'])
+                  for (final screen in [
+                    'home',
+                    'account',
+                    'chat',
+                    'details',
+                    'call',
+                    'lock',
+                  ])
                     TextButton(
                       onPressed: () => setState(() => _screen = screen),
                       child: Text(screen),

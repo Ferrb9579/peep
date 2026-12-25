@@ -2,7 +2,7 @@
 
 Peep is a Flutter messaging and calling application with a Rust signaling and
 media server. It supports username-based accounts, direct and group conversations
-with post-quantum end-to-end encryption, encrypted audio/video attachments, calls,
+with post-quantum end-to-end encryption, encrypted attachments and voice messages, calls,
 screen sharing, and Android notifications with inline replies.
 
 ## Run locally
@@ -38,9 +38,10 @@ notification connections require WSS.
 You stay signed in between launches. **Settings** has sign-out, password change
 (which signs out other devices) and light/dark appearance.
 
-Audio/video attachments are limited to 8 MiB. Empty or unsupported files are
-rejected before sending, and received chunks are bounded and validated before
-playback.
+Files of any type can be sent, up to 8 MiB each. Photos, video and audio open in
+the chat; everything else, including SVG, is only offered for saving. Received
+chunks are bounded and validated first. When a browser runs out of storage, the
+oldest files are dropped before any message.
 
 The engine listens on `127.0.0.1:8787` by default (`PEEP_ENGINE_ADDR` overrides this).
 Its SQLite path defaults to `peep-mailboxes.sqlite3`; use `PEEP_DB_PATH` or
@@ -86,6 +87,12 @@ What this does not do:
   scheduled message is due and that a silent update, such as a reaction, was sent.
 - Deleting a message for everyone asks the other devices to remove it. Someone may
   have read or copied it first, and a modified client can ignore the request.
+- When someone leaves a group, its key is replaced once the owner's device is next
+  online. Until then the engine alone keeps them out.
+- Disappearing messages rely on every device removing them. Anyone can copy or
+  photograph a message first, and the server keeps undelivered ones for 30 days.
+- App lock hides Peep from someone holding your unlocked device. It does not add
+  encryption to what is stored.
 - One device per account: signing in on another device replaces the key, and that
   device cannot read earlier messages.
 - The ML-KEM code is a pure Dart package that has not been independently audited.
@@ -111,16 +118,28 @@ A group from an older version gets a new key when its owner next opens Peep.
   restores your previous reading position.
 - Sent messages show whether they are waiting, sent, delivered or read, and the
   chat shows when the other person is typing.
-- The clock beside **Send** schedules a text message, up to a year ahead. The
+- The clock beside **Send** schedules a message, up to a year ahead, and files
+  offer **Send later** before they are sent. The
   engine holds the encrypted message and delivers it on time, even when Peep is
   closed. The strip above the composer lists what is waiting, to send now or
   delete. If the contact changes devices, waiting messages can only be read there
   once you have accepted the new key.
-- Each message's menu offers reactions, **Copy message**, **Quote in reply** and
-  **Delete**, plus **Edit** for your own text. Quotes become plain text in the
-  composer and preserve the existing draft. Long press on touch screens.
-- Long press or right-click a chat to pin or mute it. Muted chats still count
-  unread messages but do not notify.
+- Each message's menu offers reactions, **Reply**, **Forward**, **Star**, **Copy
+  message** and **Delete**, plus **Edit** for your own text. Long press on touch
+  screens. Tapping the quote in a reply goes to the original.
+- The microphone records a voice message of up to five minutes.
+- `*bold*`, `_italic_`, `~struck~` and `` `code` `` are formatted, and web links open.
+- **Disappearing messages**, in a chat's menu, removes new messages from every
+  device after between five minutes and 30 days. The time counts from sending on
+  your device and from arrival on theirs.
+- Long press or right-click a chat to pin, mute, archive, block or delete it.
+  Muted chats still count unread messages but do not notify. Archived chats come
+  back when something new arrives, unless they are muted. Blocked people are not
+  told; what they send is dropped.
+- Tap a group's name for its members. Anyone can rename it, add people or leave;
+  the owner can remove others. New members do not see earlier messages.
+- The inbox search also looks through the messages of every chat. **Settings**
+  has **Starred messages**, **Blocked people** and **App lock**.
 - **Settings → Appearance** changes the theme, color, message size and chat
   background. **Settings** also turns read receipts and the typing indicator off.
   These choices stay on the device.
@@ -183,8 +202,8 @@ rather than editing codec lists in SDP.
 ## Code organization
 
 - `lib/main.dart`: chooses the screen to show and owns the text fields.
-- `lib/app/`: the controller for the session, open conversation and calls, plus
-  remembered preferences.
+- `lib/app/`: the controller for the session, open conversation and calls, app
+  lock, and remembered preferences.
 - `lib/crypto/`: identities, key exchange, sessions, and contact trust.
 - `lib/messaging/`: platform-independent messaging: queueing, delivery, receipts,
   attachments, group keys, and reconnection.
@@ -198,7 +217,7 @@ rather than editing codec lists in SDP.
 - `lib/models/call_session.dart`: call outcomes, direction, and duration tracking.
 - `lib/storage/`: secure local message-history storage.
 - `../peep-engine/src/`: HTTP and WebSocket front end, stores for accounts, groups,
-  keys, mailboxes and scheduled messages, and the SFU.
+  keys, blocks, mailboxes and scheduled messages, and the SFU.
 - `android/app/src/main/kotlin/`: notifications, inline replies, and screen sharing.
 
 Keep native, web, and stub APIs aligned when changing platform-facing features.
@@ -216,7 +235,9 @@ flutter build apk --debug
 ```
 
 `test/engine_test.dart` runs two real clients against the engine binary built above
-and is skipped if it is missing. Other tests cover encryption, inbox navigation/search, group-creation errors, account
+and is skipped if it is missing. `test/alignment_test.dart` measures
+whether icons and the text beside them line up on every screen and sheet, so add new
+ones there. Other tests cover encryption, inbox navigation/search, group-creation errors, account
 validation, call participants, the composer, media presets, codec fallbacks, and
 preservation of negotiated sender parameters.
 

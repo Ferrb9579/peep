@@ -1,6 +1,11 @@
 /// Plain data shared by every platform, screen and service.
 library;
 
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'message_format.dart';
+
 enum PeerStatus {
   idle,
   signaling,
@@ -60,6 +65,9 @@ class GroupSummary {
   final String id;
   final String name;
   final List<String> members;
+
+  String get memberCount =>
+      '${members.length} ${members.length == 1 ? 'member' : 'members'}';
   final String? owner;
   final int unreadCount;
 
@@ -91,6 +99,17 @@ class AttachmentData {
     this.viewType,
   });
 
+  factory AttachmentData.fromBytes({
+    required String name,
+    required String mimeType,
+    required Uint8List bytes,
+  }) => AttachmentData(
+    name: name,
+    mimeType: mimeType,
+    size: bytes.length,
+    dataUrl: 'data:$mimeType;base64,${base64Encode(bytes)}',
+  );
+
   final String name;
   final String mimeType;
   final int size;
@@ -102,6 +121,36 @@ class AttachmentData {
   bool get isAudio => mimeType.startsWith('audio/');
   bool get isVideo => mimeType.startsWith('video/');
 
+  /// Formats Flutter can draw. Others, such as SVG, could carry scripts and
+  /// are only offered for saving.
+  bool get isImage => const {
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'image/bmp',
+  }.contains(mimeType);
+
+  bool get isVoiceMessage => isAudio && name.startsWith(voiceMessageName);
+
+  static const voiceMessageName = 'Voice message';
+
+  /// False once the file was dropped to make room for newer messages.
+  bool get isStored => dataUrl.isNotEmpty;
+
+  /// The file itself, without the `data:` prefix.
+  Uint8List get bytes =>
+      base64Decode(dataUrl.substring(dataUrl.indexOf(',') + 1));
+
+  /// What stands for the attachment in lists and replies.
+  String get label => isVoiceMessage
+      ? voiceMessageName
+      : isImage
+      ? 'Photo'
+      : isVideo
+      ? 'Video'
+      : name;
+
   AttachmentData withViewType(String viewType) => AttachmentData(
     name: name,
     mimeType: mimeType,
@@ -111,12 +160,13 @@ class AttachmentData {
   );
 }
 
-enum ChatEventKind { react, edit, delete }
+enum ChatEventKind { react, edit, delete, timer }
 
-/// A change to an earlier message. [value] is the emoji (empty to take a
-/// reaction back) or the new text.
+/// A change to an earlier message, or to how long new ones are kept. [value]
+/// is the emoji (empty to take a reaction back), the new text, or a number of
+/// seconds. Only a [ChatEventKind.timer] has no target.
 class ChatEvent {
-  const ChatEvent(this.kind, {required this.target, this.value = ''});
+  const ChatEvent(this.kind, {this.target = '', this.value = ''});
 
   final ChatEventKind kind;
   final String target;
@@ -144,6 +194,38 @@ class ChatEvent {
   };
 }
 
+/// The message that another one answers, as its author saw it.
+class Quote {
+  const Quote({required this.id, required this.author, required this.text});
+
+  static const _maxText = 160;
+
+  factory Quote.of(ChatMessage message, {required String author}) => Quote(
+    id: message.id!,
+    author: author,
+    text: message.summary.length > _maxText
+        ? '${message.summary.substring(0, _maxText)}…'
+        : message.summary,
+  );
+
+  final String id;
+  final String author;
+  final String text;
+
+  Map<String, dynamic> toJson() => {'id': id, 'author': author, 'text': text};
+
+  static Quote? tryParse(Object? json) => switch (json) {
+    {
+      'id': final String id,
+      'author': final String author,
+      'text': final String text,
+    }
+        when id.length <= 128 && author.length <= 64 && text.length <= 400 =>
+      Quote(id: id, author: author, text: text),
+    _ => null,
+  };
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.text,
@@ -158,6 +240,12 @@ class ChatMessage {
     this.deleted = false,
     this.reactions = const {},
     this.event,
+    this.replyTo,
+    this.forwarded = false,
+    this.starred = false,
+    this.notice = false,
+    this.keepFor,
+    this.expiresAt,
   });
 
   /// Shared by sender and recipient. Null only for history saved before
@@ -182,18 +270,41 @@ class ChatMessage {
 
   /// Set on entries that only wait to be sent and are never shown.
   final ChatEvent? event;
+  final Quote? replyTo;
+  final bool forwarded;
+
+  /// Kept by this user to find it again. Never leaves the device.
+  final bool starred;
+
+  /// A line about the conversation instead of something somebody wrote.
+  final bool notice;
+
+  /// How long everyone keeps a disappearing message, and until when that is
+  /// on this device.
+  final Duration? keepFor;
+  final DateTime? expiresAt;
+
+  /// Whether to remove this now. Messages still on their way are kept.
+  bool isExpired(DateTime now) =>
+      expiresAt != null &&
+      !expiresAt!.isAfter(now) &&
+      status != MessageStatus.sending;
 
   /// Whether this is scheduled for later than now.
   bool get isWaiting => scheduled && sentAt.isAfter(DateTime.now());
   bool get isVisible => event == null && !isWaiting;
 
   /// One line that stands for the message in the inbox.
-  String get summary => deleted ? 'Message deleted' : attachment?.name ?? text;
+  String get summary => deleted
+      ? 'Message deleted'
+      : attachment?.label ?? withoutFormatting(text);
 
   ChatMessage withStatus(MessageStatus status) => _copy(status: status);
 
   /// A scheduled message whose time has come.
   ChatMessage released() => _copy(scheduled: false);
+
+  ChatMessage withStar(bool starred) => _copy(starred: starred);
 
   ChatMessage withText(String text) => _copy(text: text, edited: true);
 
@@ -212,7 +323,7 @@ class ChatMessage {
     required String author,
     required String sender,
   }) {
-    if (deleted || event != null) return this;
+    if (deleted || notice || event != null) return this;
     return switch (change.kind) {
       ChatEventKind.react when change.value.length <= 32 => withReaction(
         author,
@@ -228,6 +339,16 @@ class ChatMessage {
     };
   }
 
+  /// This message after its file was given up to save space.
+  ChatMessage withoutFile() => _copy(
+    attachment: AttachmentData(
+      name: attachment!.name,
+      mimeType: attachment!.mimeType,
+      size: attachment!.size,
+      dataUrl: '',
+    ),
+  );
+
   ChatMessage asDeleted() => ChatMessage(
     id: id,
     text: '',
@@ -236,13 +357,17 @@ class ChatMessage {
     sender: sender,
     status: status,
     deleted: true,
+    keepFor: keepFor,
+    expiresAt: expiresAt,
   );
 
   ChatMessage _copy({
     String? text,
     MessageStatus? status,
+    AttachmentData? attachment,
     bool? scheduled,
     bool? edited,
+    bool? starred,
     Map<String, String>? reactions,
   }) => ChatMessage(
     id: id,
@@ -250,14 +375,28 @@ class ChatMessage {
     isLocal: isLocal,
     sentAt: sentAt,
     sender: sender,
-    attachment: attachment,
+    attachment: attachment ?? this.attachment,
     status: status ?? this.status,
     scheduled: scheduled ?? this.scheduled,
     edited: edited ?? this.edited,
     deleted: deleted,
     reactions: reactions ?? this.reactions,
     event: event,
+    replyTo: replyTo,
+    forwarded: forwarded,
+    starred: starred ?? this.starred,
+    notice: notice,
+    keepFor: keepFor,
+    expiresAt: expiresAt,
   );
+}
+
+/// Asks for a message to be brought into view. Each request is a new object,
+/// so that the same message can be asked for twice.
+class RevealRequest {
+  RevealRequest(this.message);
+
+  final String message;
 }
 
 class MediaView {

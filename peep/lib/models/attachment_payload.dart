@@ -19,11 +19,10 @@ String normalizeAttachmentMimeType(String mimeType) =>
 bool isSupportedAttachmentMimeType(String mimeType) {
   final normalized = normalizeAttachmentMimeType(mimeType);
   final separator = normalized.indexOf('/');
-  if (separator <= 0 || separator == normalized.length - 1) return false;
-  final kind = normalized.substring(0, separator);
-  final subtype = normalized.substring(separator + 1);
-  return (kind == 'audio' || kind == 'video') &&
-      RegExp(r"^[a-z0-9!#$&^_.+-]+$").hasMatch(subtype);
+  if (separator <= 0 || normalized.length > 128) return false;
+  final token = RegExp(r"^[a-z0-9!#$&^_.+-]+$");
+  return token.hasMatch(normalized.substring(0, separator)) &&
+      token.hasMatch(normalized.substring(separator + 1));
 }
 
 String resolveAttachmentMimeType({
@@ -39,12 +38,15 @@ String resolveAttachmentMimeType({
     lookupMimeType(name, headerBytes: bytes) ?? '',
   );
   if (isSupportedAttachmentMimeType(detected)) return detected;
-  return normalizeAttachmentMimeType(fallback ?? detected);
+  final given = normalizeAttachmentMimeType(fallback ?? '');
+  return isSupportedAttachmentMimeType(given)
+      ? given
+      : 'application/octet-stream';
 }
 
 void validateAttachmentSize(int size) {
   if (size <= 0) {
-    throw StateError('The selected audio or video file is empty.');
+    throw StateError('The selected file is empty.');
   }
   if (size > maxAttachmentBytes) {
     throw StateError('Attachments must be 8 MiB or smaller.');
@@ -56,12 +58,12 @@ void validateAttachmentMetadata({
   required String mimeType,
   required int size,
 }) {
-  if (name.trim().isEmpty) {
-    throw StateError('Choose an audio or video file.');
+  if (name.trim().isEmpty || name.length > 255) {
+    throw StateError('Choose a file with a shorter name.');
   }
   validateAttachmentSize(size);
   if (!isSupportedAttachmentMimeType(mimeType)) {
-    throw StateError('Choose a valid audio or video file.');
+    throw StateError('This file has an invalid type.');
   }
 }
 
@@ -94,6 +96,7 @@ class IncomingAttachmentPayload {
     required String mimeType,
     required this.size,
     DateTime? sentAt,
+    this.details = const {},
   }) : sentAt = sentAt ?? DateTime.now(),
        mimeType = normalizeAttachmentMimeType(mimeType),
        _expectedLength = attachmentDataUrlLength(
@@ -107,6 +110,9 @@ class IncomingAttachmentPayload {
   final String mimeType;
   final int size;
   final DateTime sentAt;
+
+  /// Whatever else the sender said about the message.
+  final Map<String, dynamic> details;
   final int _expectedLength;
   final StringBuffer _data = StringBuffer();
   int _receivedLength = 0;

@@ -6,6 +6,44 @@ String formatCallDuration(Duration duration) {
   return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
 }
 
+/// A finished call, as listed under Calls.
+class CallHistoryEntry {
+  const CallHistoryEntry({
+    required this.title,
+    required this.subtitle,
+    required this.startedAt,
+    required this.outgoing,
+  });
+
+  final String title;
+  final String subtitle;
+  final DateTime startedAt;
+  final bool outgoing;
+
+  Map<String, dynamic> toJson() => {
+    'title': title,
+    'subtitle': subtitle,
+    'startedAt': startedAt.toIso8601String(),
+    'outgoing': outgoing,
+  };
+
+  static CallHistoryEntry? tryParse(Object? json) => switch (json) {
+    {
+      'title': final String title,
+      'subtitle': final String subtitle,
+      'startedAt': final String startedAt,
+      'outgoing': final bool outgoing,
+    } =>
+      CallHistoryEntry(
+        title: title,
+        subtitle: subtitle,
+        startedAt: DateTime.tryParse(startedAt) ?? DateTime.now(),
+        outgoing: outgoing,
+      ),
+    _ => null,
+  };
+}
+
 class CallSummary {
   const CallSummary({
     required this.title,

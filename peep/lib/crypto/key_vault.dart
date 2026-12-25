@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+
 import '../storage/encrypted_store.dart';
 import 'identity.dart';
 
@@ -23,6 +25,57 @@ class ContactTrust {
   final PublicIdentity? replacement;
 
   bool get changed => replacement != null;
+}
+
+/// A group's message keys. The key is replaced when someone leaves; earlier
+/// ones still open messages that were on their way at the time.
+class GroupKeyRing {
+  GroupKeyRing({
+    required this.epoch,
+    required this.keys,
+    this.members = const {},
+  });
+
+  factory GroupKeyRing.fromJson(Map<String, dynamic> json) => GroupKeyRing(
+    epoch: json['epoch'] as int,
+    keys: [for (final key in json['keys'] as List) base64Decode(key as String)],
+    members: {...(json['members'] as List).whereType<String>()},
+  );
+
+  static const _kept = 8;
+
+  /// How often the key was replaced.
+  final int epoch;
+
+  /// Newest first.
+  final List<Uint8List> keys;
+
+  /// Who has the newest key, as far as the owner's device knows.
+  final Set<String> members;
+
+  Uint8List get current => keys.first;
+
+  static String idOf(Uint8List key) =>
+      base64UrlEncode(sha256.convert(key).bytes.sublist(0, 9));
+
+  GroupKeyRing replacedBy(
+    Uint8List key, {
+    required int epoch,
+    Set<String> members = const {},
+  }) => GroupKeyRing(
+    epoch: epoch,
+    keys: [key, ...keys.take(_kept - 1)],
+    members: members,
+  );
+
+  GroupKeyRing withMembers(Set<String> members) =>
+      GroupKeyRing(epoch: epoch, keys: keys, members: members);
+
+  Map<String, dynamic> toJson() => {
+    'epoch': epoch,
+    'keys': keys.map(base64Encode).toList(),
+    'members': members.toList(),
+  };
 }
 
 /// Keystore-backed home of private keys, contact trust and session keys.
@@ -122,13 +175,25 @@ class KeyVault {
   Future<void> writeSessions(String contact, Map<String, dynamic> value) =>
       _store.write('peep:sessions-v2:$username:$contact', jsonEncode(value));
 
-  Future<Uint8List?> groupKey(String groupId) async {
+  Future<GroupKeyRing?> groupKeys(String groupId) async {
+    final json = await _readJson('peep:group-keys-v3:$username:$groupId');
+    if (json != null) return GroupKeyRing.fromJson(json);
+    // Before groups could change, they had a single key.
     final stored = await _store.read('peep:group-key-v2:$username:$groupId');
-    return stored == null || stored.isEmpty ? null : base64Decode(stored);
+    return stored == null || stored.isEmpty
+        ? null
+        : GroupKeyRing(epoch: 0, keys: [base64Decode(stored)]);
   }
 
-  Future<void> saveGroupKey(String groupId, Uint8List key) =>
-      _store.write('peep:group-key-v2:$username:$groupId', base64Encode(key));
+  Future<void> saveGroupKeys(String groupId, GroupKeyRing ring) => _store.write(
+    'peep:group-keys-v3:$username:$groupId',
+    jsonEncode(ring.toJson()),
+  );
+
+  Future<void> forgetGroupKeys(String groupId) async {
+    await _store.delete('peep:group-keys-v3:$username:$groupId');
+    await _store.delete('peep:group-key-v2:$username:$groupId');
+  }
 
   Future<Map<String, dynamic>?> _readJson(String key) async {
     final stored = await _store.read(key);

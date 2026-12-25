@@ -82,6 +82,27 @@ class PeepApi {
   Future<List<GroupSummary>> listGroups() async =>
       _list(await post('/api/groups/list'), 'groups', GroupSummary.fromJson);
 
+  Future<void> renameGroup(String groupId, String name) =>
+      post('/api/groups/rename', {'groupId': groupId, 'name': name});
+
+  Future<void> addGroupMembers(String groupId, List<String> members) =>
+      post('/api/groups/members/add', {'groupId': groupId, 'members': members});
+
+  /// Also how someone leaves a group themselves.
+  Future<void> removeGroupMember(String groupId, String username) => post(
+    '/api/groups/members/remove',
+    {'groupId': groupId, 'username': username},
+  );
+
+  Future<Set<String>> listBlocked() async =>
+      switch ((await post('/api/blocks/list'))['blocked']) {
+        final List<dynamic> names => names.whereType<String>().toSet(),
+        _ => const {},
+      };
+
+  Future<void> setBlocked(String contact, bool blocked) =>
+      post('/api/blocks/set', {'contact': contact, 'blocked': blocked});
+
   Future<List<MailboxSummary>> listMailbox() async =>
       _list(await post('/api/mailbox/list'), 'chats', MailboxSummary.fromJson);
 
@@ -111,12 +132,13 @@ class PeepApi {
 
   Future<void> publishGroupKeyEnvelopes(
     String groupId,
-    Map<String, String> envelopes,
-  ) => post('/api/groups/key-envelopes/update', {
+    Map<String, String> envelopes, {
+    required int epoch,
+  }) => post('/api/groups/key-envelopes/update', {
     'groupId': groupId,
     'envelopes': [
       for (final MapEntry(:key, :value) in envelopes.entries)
-        {'username': key, 'encryptedKey': value},
+        {'username': key, 'encryptedKey': value, 'epoch': epoch},
     ],
   });
 

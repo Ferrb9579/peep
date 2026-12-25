@@ -61,10 +61,41 @@ Future<Uint8List> _collectAttachmentBytes(Stream<List<int>> stream) async {
   return bytes;
 }
 
+/// Lets the user choose where to keep a file. Returns false if they do not.
+Future<bool> saveAttachment(AttachmentData attachment) async {
+  final bytes = attachment.bytes;
+  final path = await fp.FilePicker.platform.saveFile(
+    fileName: attachment.name.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_'),
+    bytes: bytes,
+  );
+  if (path == null) return false;
+  // Phones write the file themselves; on desktops the path is a real one.
+  if (!Platform.isAndroid && !Platform.isIOS) {
+    await File(path).writeAsBytes(bytes, flush: true);
+  }
+  return true;
+}
+
+Future<String> recordingPath(String extension) async {
+  final directory = await getTemporaryDirectory();
+  final name = DateTime.now().microsecondsSinceEpoch;
+  return '${directory.path}/peep-recording-$name.$extension';
+}
+
+/// Reads a finished recording and removes the file.
+Future<(Uint8List, String?)> takeRecording(String path) async {
+  final file = File(path);
+  try {
+    return (await file.readAsBytes(), null);
+  } finally {
+    await file.delete();
+  }
+}
+
 /// Lets the user choose a file, or returns null if they change their mind.
-Future<AttachmentData?> pickAttachment() async {
+Future<AttachmentData?> pickAttachment({bool media = false}) async {
   final result = await fp.FilePicker.platform.pickFiles(
-    type: fp.FileType.media,
+    type: media ? fp.FileType.media : fp.FileType.any,
     allowMultiple: false,
     withData: false,
     withReadStream: true,
@@ -74,11 +105,10 @@ Future<AttachmentData?> pickAttachment() async {
   validateAttachmentSize(file.size);
   final bytes = await _readPickedAttachmentBytes(file);
   final mimeType = resolveAttachmentMimeType(name: file.name, bytes: bytes);
-  return AttachmentData(
+  return AttachmentData.fromBytes(
     name: file.name,
     mimeType: mimeType,
-    size: bytes.length,
-    dataUrl: 'data:$mimeType;base64,${base64Encode(bytes)}',
+    bytes: bytes,
   );
 }
 
@@ -1682,6 +1712,7 @@ class _NativeAttachmentPlayerState extends State<_NativeAttachmentPlayer> {
   VideoPlayerController? _videoController;
   AudioPlayer? _audioPlayer;
   bool _audioPlaying = false;
+  File? _videoFile;
   bool _loading = true;
   Object? _error;
 
@@ -1703,6 +1734,7 @@ class _NativeAttachmentPlayerState extends State<_NativeAttachmentPlayer> {
         final file = File(
           '${directory.path}/peep-${DateTime.now().microsecondsSinceEpoch}-$safeName',
         );
+        _videoFile = file;
         await file.writeAsBytes(bytes, flush: true);
         final controller = VideoPlayerController.file(file);
         await controller.initialize();
@@ -1718,7 +1750,13 @@ class _NativeAttachmentPlayerState extends State<_NativeAttachmentPlayer> {
 
   @override
   void dispose() {
-    _videoController?.dispose();
+    // Leave no readable copy of an encrypted message behind.
+    final file = _videoFile;
+    unawaited(
+      (_videoController?.dispose() ?? Future<void>.value())
+          .then((_) async => file?.delete())
+          .then((_) {}, onError: (_) {}),
+    );
     _audioPlayer?.dispose();
     super.dispose();
   }

@@ -5,6 +5,7 @@ import 'package:peep/models/chat_preferences.dart';
 import 'package:peep/peer.dart';
 import 'package:peep/ui/appearance_sheet.dart';
 import 'package:peep/ui/conversation_screen.dart';
+import 'package:peep/ui/message_bubble.dart';
 import 'package:peep/ui/messenger_home.dart';
 import 'package:peep/ui/peep_theme.dart';
 import 'package:peep/ui/schedule_sheet.dart';
@@ -67,10 +68,12 @@ void main() {
     scheduledCount: scheduled,
     onSchedule: () => log.add('schedule'),
     onShowScheduled: () => log.add('show scheduled'),
-    onReact: (message, emoji) => log.add('react ${message.id} $emoji'),
-    onEdit: (message, text) => log.add('edit ${message.id} $text'),
-    onDelete: (message, {required forEveryone}) =>
-        log.add('delete ${message.id} $forEveryone'),
+    actions: MessageActions(
+      onReact: (message, emoji) => log.add('react ${message.id} $emoji'),
+      onEdit: (message, text) => log.add('edit ${message.id} $text'),
+      onDelete: (message, {required forEveryone}) =>
+          log.add('delete ${message.id} $forEveryone'),
+    ),
   );
 
   test('text stays readable with every color in both themes', () {

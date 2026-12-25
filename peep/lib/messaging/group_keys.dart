@@ -17,40 +17,78 @@ class GroupKeys {
   String _context(String groupId, String from, String to) =>
       'group:$groupId:$from>$to';
 
-  /// Returns the group's key, creating it if this account owns the group.
-  Future<Uint8List> load(GroupSummary group) async {
-    final stored = await vault.groupKey(group.id);
-    if (stored != null) return stored;
-
-    final envelope = await api.fetchGroupKeyEnvelope(group.id);
-    final sealed = _decodeEnvelope(envelope);
-    if (sealed == null) {
-      if (group.owner == vault.username) {
-        await create(group);
-        return (await vault.groupKey(group.id))!;
+  /// Returns the group's keys, creating them if this account owns the group,
+  /// and adopts a newer key that another member shared.
+  Future<GroupKeyRing> load(GroupSummary group) async {
+    final known = await vault.groupKeys(group.id);
+    try {
+      final sealed = _decodeEnvelope(await api.fetchGroupKeyEnvelope(group.id));
+      if (sealed == null) {
+        if (known != null) return known;
+        if (group.owner == vault.username) return create(group);
+        throw StateError(
+          'Waiting for ${group.owner ?? 'the group owner'} to open Peep and '
+          'share this group’s encryption key.',
+        );
       }
-      throw StateError(
-        'Waiting for ${group.owner ?? 'the group owner'} to open Peep and '
-        'share this group’s encryption key.',
-      );
+      if (known != null && _epoch(sealed) <= known.epoch) return known;
+      final (key, epoch) = await _open(group, sealed);
+      if (known != null && epoch <= known.epoch) return known;
+      final ring =
+          known?.replacedBy(key, epoch: epoch) ??
+          GroupKeyRing(epoch: epoch, keys: [key]);
+      await vault.saveGroupKeys(group.id, ring);
+      return ring;
+    } catch (_) {
+      // Without a connection, earlier messages are still readable.
+      if (known != null) return known;
+      rethrow;
     }
-    final key = await _open(group, sealed);
-    await vault.saveGroupKey(group.id, key);
-    return key;
   }
 
-  Future<void> create(GroupSummary group) async {
-    if (await vault.groupKey(group.id) == null) {
-      await vault.saveGroupKey(group.id, secureRandomBytes(32));
+  Future<GroupKeyRing> create(GroupSummary group) async {
+    var ring = await vault.groupKeys(group.id);
+    if (ring == null) {
+      ring = GroupKeyRing(
+        epoch: 0,
+        keys: [secureRandomBytes(32)],
+        members: {...group.members},
+      );
+      await vault.saveGroupKeys(group.id, ring);
     }
     await share(group);
+    return ring;
+  }
+
+  /// Follows changes to the group. Its owner replaces the key after someone
+  /// left, so that they cannot read what is written from then on.
+  Future<List<String>> maintain(GroupSummary group) async {
+    final ring = await vault.groupKeys(group.id);
+    if (ring == null) return const [];
+    final members = {...group.members};
+    if (group.owner == vault.username &&
+        (ring.members.length != members.length ||
+            !ring.members.containsAll(members))) {
+      final someoneLeft = ring.members.difference(members).isNotEmpty;
+      await vault.saveGroupKeys(
+        group.id,
+        someoneLeft
+            ? ring.replacedBy(
+                secureRandomBytes(32),
+                epoch: ring.epoch + 1,
+                members: members,
+              )
+            : ring.withMembers(members),
+      );
+    }
+    return share(group);
   }
 
   /// Seals the key, if this device has it, for every member's current identity
   /// and returns the members whose changed identity must be reviewed first.
   Future<List<String>> share(GroupSummary group) async {
-    final key = await vault.groupKey(group.id);
-    if (key == null) return const [];
+    final ring = await vault.groupKeys(group.id);
+    if (ring == null) return const [];
     final identity = await vault.identity();
     final needsReview = <String>[];
     final envelopes = <String, String>{};
@@ -77,16 +115,29 @@ class GroupKeys {
         'v': 2,
         'from': vault.username,
         'handshake': handshake,
-        ...await encryptJson(sealingKey.bytes, {'key': base64Encode(key)}),
+        'epoch': ring.epoch,
+        ...await encryptJson(sealingKey.bytes, {
+          'key': base64Encode(ring.current),
+          'epoch': ring.epoch,
+        }),
       });
     }
     if (envelopes.isNotEmpty) {
-      await api.publishGroupKeyEnvelopes(group.id, envelopes);
+      await api.publishGroupKeyEnvelopes(
+        group.id,
+        envelopes,
+        epoch: ring.epoch,
+      );
     }
     return needsReview;
   }
 
-  Future<Uint8List> _open(
+  static int _epoch(Map<String, dynamic> json) => switch (json['epoch']) {
+    final int epoch when epoch >= 0 => epoch,
+    _ => 0,
+  };
+
+  Future<(Uint8List, int)> _open(
     GroupSummary group,
     Map<String, dynamic> sealed,
   ) async {
@@ -116,7 +167,7 @@ class GroupKeys {
       final opened = await decryptJson(key.bytes, sealed);
       final bytes = base64Decode(opened['key'] as String);
       if (bytes.length != 32) throw const FormatException();
-      return bytes;
+      return (bytes, _epoch(opened));
     } catch (_) {
       throw StateError(
         'This group’s key was shared with another device. Ask a member to '

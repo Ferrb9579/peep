@@ -1,12 +1,18 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/appearance.dart';
+import '../models/call_session.dart';
 import '../models/chat_preferences.dart';
 import '../peer.dart';
+import '../storage/message_history.dart' show FoundMessage;
 import 'appearance_sheet.dart';
+import 'chat_sheets.dart';
 import 'interaction_feedback.dart';
 import 'peep_theme.dart';
+import 'time_format.dart';
 
 /// View model for one direct-conversation row in the unified inbox.
 class ChatListEntry {
@@ -23,22 +29,6 @@ class ChatListEntry {
   final DateTime updatedAt;
   final int unreadCount;
   final String? displayTime;
-}
-
-/// A lightweight local record for the Calls tab. Call transport remains owned
-/// by the application controller.
-class CallHistoryEntry {
-  const CallHistoryEntry({
-    required this.title,
-    required this.subtitle,
-    required this.startedAt,
-    required this.outgoing,
-  });
-
-  final String title;
-  final String subtitle;
-  final DateTime startedAt;
-  final bool outgoing;
 }
 
 class MessengerHome extends StatefulWidget {
@@ -70,6 +60,14 @@ class MessengerHome extends StatefulWidget {
     this.onServerChanged,
     this.detail,
     this.selectedKey,
+    this.chatActions,
+    this.onSearchMessages,
+    this.onOpenFound,
+    this.nameOf,
+    this.onShowStarred,
+    this.onShowBlocked,
+    this.appLockEnabled = false,
+    this.onAppLock,
   });
 
   final TextEditingController signalingController;
@@ -109,6 +107,18 @@ class MessengerHome extends StatefulWidget {
   /// The contact username or group id shown in [detail].
   final String? selectedKey;
 
+  /// Further actions for a chat's menu, given its username or `group:<id>`.
+  final Map<String, VoidCallback> Function(String chat)? chatActions;
+
+  /// Looks through the messages of every conversation.
+  final Future<List<FoundMessage>> Function(String query)? onSearchMessages;
+  final ValueChanged<FoundMessage>? onOpenFound;
+  final String? Function(String conversation)? nameOf;
+  final VoidCallback? onShowStarred;
+  final VoidCallback? onShowBlocked;
+  final bool appLockEnabled;
+  final VoidCallback? onAppLock;
+
   @override
   State<MessengerHome> createState() => _MessengerHomeState();
 }
@@ -122,9 +132,13 @@ class _MessengerHomeState extends State<MessengerHome> {
   int _tabIndex = 0;
   String _searchQuery = '';
   _Filter _filter = _Filter.all;
+  bool _archiveOpen = false;
+  List<FoundMessage> _found = const [];
+  Timer? _searchDelay;
 
   @override
   void dispose() {
+    _searchDelay?.cancel();
     _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -202,8 +216,37 @@ class _MessengerHomeState extends State<MessengerHome> {
 
   void _clearSearch() {
     _searchController.clear();
-    setState(() => _searchQuery = '');
+    _search('');
   }
+
+  void _search(String query) {
+    setState(() {
+      _searchQuery = query;
+      if (query.trim().length < 2) _found = const [];
+    });
+    _searchDelay?.cancel();
+    final search = widget.onSearchMessages;
+    if (search == null || query.trim().length < 2) return;
+    _searchDelay = Timer(const Duration(milliseconds: 250), () async {
+      try {
+        final found = await search(query);
+        if (mounted && _searchQuery == query) {
+          setState(() => _found = found.take(30).toList());
+        }
+      } catch (_) {
+        if (mounted) showPeepFeedback(context, 'Could not search messages.');
+      }
+    });
+  }
+
+  /// Archived chats come back while they have something new to read.
+  bool _archived(String chat, int unread) =>
+      widget.preferences.archived.contains(chat) &&
+      (unread == 0 || widget.preferences.muted.contains(chat));
+
+  /// Whether the current list includes a chat. A search finds all of them.
+  bool _inList(String chat, int unread) =>
+      _searchQuery.trim().isNotEmpty || _archived(chat, unread) == _archiveOpen;
 
   void _resetFilters() {
     _clearSearch();
@@ -228,18 +271,27 @@ class _MessengerHomeState extends State<MessengerHome> {
       if (_filter != _Filter.groups)
         for (final entry in widget.chatEntries)
           if ((_filter == _Filter.all || entry.unreadCount > 0) &&
+              _inList(entry.contactUsername, entry.unreadCount) &&
               _matchesSearch(entry.contactUsername, entry.lastText))
             entry,
     ];
     final groups = [
       for (final group in widget.groups)
         if ((_filter != _Filter.unread || group.unreadCount > 0) &&
+            _inList(_groupKey(group), group.unreadCount) &&
             _matchesSearch(group.name, group.members.join(' ')))
           group,
     ];
     final newContact = _newContact;
     final isNew = widget.chatEntries.isEmpty && widget.groups.isEmpty;
     final pinned = widget.preferences.pinned;
+    final archivedCount =
+        widget.chatEntries
+            .where((e) => _archived(e.contactUsername, e.unreadCount))
+            .length +
+        widget.groups
+            .where((g) => _archived(_groupKey(g), g.unreadCount))
+            .length;
     bool entryPinned(ChatListEntry entry) =>
         pinned.contains(entry.contactUsername);
     bool groupPinned(GroupSummary group) => pinned.contains(_groupKey(group));
@@ -261,7 +313,8 @@ class _MessengerHomeState extends State<MessengerHome> {
           _sectionLabel('Someone new'),
         ListTile(
           contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-          leading: PeepAvatar(label: newContact),
+          horizontalTitleGap: 12,
+          leading: PeepAvatar(label: newContact, radius: 23),
           title: Text('Message @$newContact'),
           onTap: widget.connecting
               ? null
@@ -272,6 +325,37 @@ class _MessengerHomeState extends State<MessengerHome> {
                 },
         ),
       ],
+      if (_found.isNotEmpty) ...[
+        _sectionLabel('Messages'),
+        for (final found in _found)
+          FoundMessageTile(
+            inset: 12,
+            found: found,
+            conversation: widget.nameOf?.call(found.conversation) ?? '',
+            onTap: () => widget.onOpenFound?.call(found),
+          ),
+      ],
+      if (archivedCount > 0 && !_archiveOpen && _searchQuery.trim().isEmpty)
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          horizontalTitleGap: 12,
+          leading: SizedBox(
+            width: 46,
+            child: Icon(Icons.archive_outlined, color: context.peep.muted),
+          ),
+          title: Text(
+            'Archived',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          trailing: Text(
+            '$archivedCount',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          onTap: () => setState(() {
+            _archiveOpen = true;
+            _filter = _Filter.all;
+          }),
+        ),
     ];
     return Column(
       children: [
@@ -280,7 +364,7 @@ class _MessengerHomeState extends State<MessengerHome> {
           child: TextField(
             controller: _searchController,
             focusNode: _searchFocus,
-            onChanged: (value) => setState(() => _searchQuery = value),
+            onChanged: _search,
             textInputAction: TextInputAction.search,
             decoration: InputDecoration(
               hintText: 'Search or enter a username',
@@ -303,39 +387,58 @@ class _MessengerHomeState extends State<MessengerHome> {
             ),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 8, 6),
-          child: Row(
-            children: [
-              Expanded(
-                child: Wrap(
-                  spacing: 6,
-                  children: [
-                    for (final (filter, label) in const [
-                      (_Filter.all, 'All'),
-                      (_Filter.unread, 'Unread'),
-                      (_Filter.groups, 'Groups'),
-                    ])
-                      ChoiceChip(
-                        label: Text(label),
-                        selected: _filter == filter,
-                        onSelected: (_) => setState(() => _filter = filter),
-                      ),
-                  ],
+        if (_archiveOpen)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 16, 6),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Back to chats',
+                  onPressed: () => setState(() => _archiveOpen = false),
+                  icon: const Icon(Icons.arrow_back_rounded),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Refresh conversations',
-                onPressed: widget.groupsBusy || _refreshing ? null : _refresh,
-                icon: Icon(
-                  Icons.refresh_rounded,
-                  size: 20,
-                  color: context.peep.muted,
+                const SizedBox(width: 4),
+                Text(
+                  'Archived',
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-              ),
-            ],
+              ],
+            ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 8, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final (filter, label) in const [
+                        (_Filter.all, 'All'),
+                        (_Filter.unread, 'Unread'),
+                        (_Filter.groups, 'Groups'),
+                      ])
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: _filter == filter,
+                          onSelected: (_) => setState(() => _filter = filter),
+                        ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Refresh conversations',
+                  onPressed: widget.groupsBusy || _refreshing ? null : _refresh,
+                  icon: Icon(
+                    Icons.refresh_rounded,
+                    size: 20,
+                    color: context.peep.muted,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
         SizedBox(
           height: 2,
           child: widget.connecting || widget.groupsBusy || _refreshing
@@ -345,15 +448,23 @@ class _MessengerHomeState extends State<MessengerHome> {
         Expanded(
           child: rows.isEmpty
               ? PeepEmpty(
-                  title: isNew ? 'No messages yet' : 'Nothing here',
+                  title: isNew
+                      ? 'No messages yet'
+                      : _archiveOpen
+                      ? 'No archived chats'
+                      : 'Nothing here',
                   message: isNew
                       ? 'You need a friend’s username to write to them.'
+                      : _archiveOpen
+                      ? 'Archive a chat from its menu to keep it here.'
                       : 'No conversation matches this search and filter.',
                   action: isNew
                       ? FilledButton(
                           onPressed: _showNewChat,
                           child: const Text('Start a conversation'),
                         )
+                      : _archiveOpen
+                      ? null
                       : TextButton(
                           onPressed: _resetFilters,
                           child: const Text('Reset filters'),
@@ -395,14 +506,20 @@ class _MessengerHomeState extends State<MessengerHome> {
   );
 
   Map<String, VoidCallback> _chatActions(String chat) {
+    final further = widget.chatActions?.call(chat) ?? const {};
     final onPreferences = widget.onPreferences;
-    if (onPreferences == null) return const {};
+    if (onPreferences == null) return further;
     final chosen = widget.preferences;
     return {
       chosen.pinned.contains(chat) ? 'Unpin' : 'Pin': () =>
           onPreferences(chosen.copyWith(pinned: toggled(chosen.pinned, chat))),
       chosen.muted.contains(chat) ? 'Unmute' : 'Mute': () =>
           onPreferences(chosen.copyWith(muted: toggled(chosen.muted, chat))),
+      chosen.archived.contains(chat) ? 'Unarchive' : 'Archive': () =>
+          onPreferences(
+            chosen.copyWith(archived: toggled(chosen.archived, chat)),
+          ),
+      ...further,
     };
   }
 
@@ -430,8 +547,9 @@ class _MessengerHomeState extends State<MessengerHome> {
         final call = widget.callHistory[index];
         return ListTile(
           contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-          leading: PeepAvatar(label: call.title),
-          title: Text(call.title),
+          horizontalTitleGap: 12,
+          leading: PeepAvatar(label: call.title, radius: 23),
+          title: TitleWithTime(call.title, call.startedAt),
           subtitle: Row(
             children: [
               Icon(
@@ -447,10 +565,6 @@ class _MessengerHomeState extends State<MessengerHome> {
                 child: Text(call.subtitle, overflow: TextOverflow.ellipsis),
               ),
             ],
-          ),
-          trailing: Text(
-            _compactTime(call.startedAt),
-            style: Theme.of(context).textTheme.bodySmall,
           ),
         );
       },
@@ -530,6 +644,12 @@ class _MessengerHomeState extends State<MessengerHome> {
             onChanged: onAppearance,
           ),
         ),
+      if (widget.onShowStarred case final onShowStarred?)
+        _SettingsTile(
+          icon: Icons.star_outline_rounded,
+          title: 'Starred messages',
+          onTap: onShowStarred,
+        ),
       _sectionLabel('Privacy and account'),
       _SettingsTile(
         icon: Icons.lock_outline_rounded,
@@ -550,7 +670,7 @@ class _MessengerHomeState extends State<MessengerHome> {
           contentPadding: const EdgeInsets.symmetric(horizontal: 12),
           secondary: const Icon(Icons.done_all_rounded),
           title: const Text('Read receipts'),
-          subtitle: const Text('Let people see that you read their messages'),
+          subtitle: const Text('Let people see what you have read'),
           value: widget.preferences.readReceipts,
           onChanged: (value) =>
               onPreferences(widget.preferences.copyWith(readReceipts: value)),
@@ -566,6 +686,21 @@ class _MessengerHomeState extends State<MessengerHome> {
           ),
         ),
       ],
+      if (widget.onAppLock case final onAppLock?)
+        SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          secondary: const Icon(Icons.pin_outlined),
+          title: const Text('App lock'),
+          subtitle: const Text('Ask for a PIN to open Peep'),
+          value: widget.appLockEnabled,
+          onChanged: (_) => onAppLock(),
+        ),
+      if (widget.onShowBlocked case final onShowBlocked?)
+        _SettingsTile(
+          icon: Icons.block_rounded,
+          title: 'Blocked people',
+          onTap: onShowBlocked,
+        ),
       if (widget.onChangePassword != null)
         _SettingsTile(
           icon: Icons.key_outlined,
@@ -1218,7 +1353,7 @@ class _ConversationTile extends StatelessWidget {
     final subtitle =
         entry?.lastText ??
         switch (unread) {
-          0 => '${group!.members.length} members',
+          0 => group!.memberCount,
           1 => 'New encrypted message',
           _ => '$unread new encrypted messages',
         };
@@ -1272,7 +1407,7 @@ class _ConversationTile extends StatelessWidget {
                             const SizedBox(width: 8),
                             Text(
                               entry.displayTime ??
-                                  _compactTime(entry.updatedAt),
+                                  compactTime(context, entry.updatedAt),
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
@@ -1363,19 +1498,4 @@ class _SettingsTile extends StatelessWidget {
     ),
     onTap: onTap,
   );
-}
-
-String _compactTime(DateTime time) {
-  final now = DateTime.now();
-  final today = DateTime(now.year, now.month, now.day);
-  final date = DateTime(time.year, time.month, time.day);
-  final days = today.difference(date).inDays;
-  if (days <= 0) {
-    return '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
-  }
-  if (days == 1) return 'Yesterday';
-  if (days < 7) {
-    return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][time.weekday - 1];
-  }
-  return '${time.day}/${time.month}';
 }

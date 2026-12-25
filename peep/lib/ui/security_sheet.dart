@@ -237,12 +237,53 @@ class KeyChangeBanner extends StatelessWidget {
   final VoidCallback onReview;
 
   @override
+  Widget build(BuildContext context) => _Banner(
+    icon: Icons.gpp_maybe_outlined,
+    text: 'The security key for $contact changed. Messages are paused.',
+    action: 'Review',
+    onAction: onReview,
+  );
+}
+
+class BlockedBanner extends StatelessWidget {
+  const BlockedBanner({
+    super.key,
+    required this.contact,
+    required this.onUnblock,
+  });
+
+  final String contact;
+  final VoidCallback onUnblock;
+
+  @override
+  Widget build(BuildContext context) => _Banner(
+    icon: Icons.block_rounded,
+    text: 'You blocked $contact.',
+    action: 'Unblock',
+    onAction: onUnblock,
+  );
+}
+
+class _Banner extends StatelessWidget {
+  const _Banner({
+    required this.icon,
+    required this.text,
+    required this.action,
+    required this.onAction,
+  });
+
+  final IconData icon;
+  final String text;
+  final String action;
+  final VoidCallback onAction;
+
+  @override
   Widget build(BuildContext context) {
     final colors = context.peep;
     return Semantics(
       liveRegion: true,
       child: Container(
-        margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
         padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
         decoration: BoxDecoration(
           color: colors.warning.withValues(alpha: .12),
@@ -250,18 +291,18 @@ class KeyChangeBanner extends StatelessWidget {
         ),
         child: Row(
           children: [
-            Icon(Icons.gpp_maybe_outlined, color: colors.warning, size: 22),
+            Icon(icon, color: colors.warning, size: 22),
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                'The security key for $contact changed. Messages are paused.',
+                text,
                 style: const TextStyle(fontSize: 13, height: 1.4),
               ),
             ),
             TextButton(
-              onPressed: onReview,
+              onPressed: onAction,
               style: TextButton.styleFrom(foregroundColor: colors.ink),
-              child: const Text('Review'),
+              child: Text(action),
             ),
           ],
         ),

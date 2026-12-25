@@ -120,8 +120,10 @@ void _onJsTrackEnded(JSObject track, void Function() callback) {
 }
 
 /// Lets the user choose a file, or returns null if they change their mind.
-Future<AttachmentData?> pickAttachment() async {
-  final file = await _pickWebAttachmentFile();
+Future<AttachmentData?> pickAttachment({bool media = false}) async {
+  final file = await _pickWebAttachmentFile(
+    media ? 'image/*,video/*,audio/*' : '',
+  );
   if (file == null) return null;
   validateAttachmentSize(file.size);
   final bytes = await _readWebAttachmentBytes(file);
@@ -130,12 +132,42 @@ Future<AttachmentData?> pickAttachment() async {
     bytes: bytes,
     fallback: file.type,
   );
-  return AttachmentData(
+  return AttachmentData.fromBytes(
     name: file.name,
     mimeType: mimeType,
-    size: bytes.length,
-    dataUrl: 'data:$mimeType;base64,${base64Encode(bytes)}',
+    bytes: bytes,
   );
+}
+
+/// Downloads the file. It is never opened as a page, which could run scripts.
+Future<bool> saveAttachment(AttachmentData attachment) async {
+  final url = html.Url.createObjectUrlFromBlob(
+    html.Blob([attachment.bytes], 'application/octet-stream'),
+  );
+  html.AnchorElement(href: url)
+    ..download = attachment.name
+    ..click();
+  Timer(const Duration(minutes: 1), () => html.Url.revokeObjectUrl(url));
+  return true;
+}
+
+/// Browsers choose their own address for a recording.
+Future<String> recordingPath(String extension) async => '';
+
+/// Reads a finished recording and releases it.
+Future<(Uint8List, String?)> takeRecording(String path) async {
+  try {
+    final response = await html.HttpRequest.request(
+      path,
+      responseType: 'arraybuffer',
+    );
+    return (
+      (response.response as ByteBuffer).asUint8List(),
+      response.getResponseHeader('content-type'),
+    );
+  } finally {
+    html.Url.revokeObjectUrl(path);
+  }
 }
 
 int _nextAttachmentViewId = 0;
@@ -161,9 +193,9 @@ AttachmentData registerAttachment(AttachmentData attachment) {
   return attachment.withViewType(viewType);
 }
 
-Future<html.File?> _pickWebAttachmentFile() {
+Future<html.File?> _pickWebAttachmentFile(String accept) {
   final input = html.FileUploadInputElement()
-    ..accept = 'audio/*,video/*'
+    ..accept = accept
     ..multiple = false;
   final completer = Completer<html.File?>();
   late StreamSubscription<html.Event> changeSubscription;

@@ -13,7 +13,7 @@ import '../models/conversation_id.dart';
 import '../peer.dart';
 import '../services/peep_api.dart';
 import '../storage/message_history.dart';
-import '../ui/messenger_home.dart' show CallHistoryEntry, ChatListEntry;
+import '../ui/messenger_home.dart' show ChatListEntry;
 import 'app_preferences.dart';
 
 String readableError(Object error) {
@@ -35,9 +35,15 @@ class OpenConversation {
 
   final String key;
   final String title;
-  final GroupSummary? group;
+
+  /// Follows changes to the group while it is open.
+  GroupSummary? group;
   final List<ChatMessage> messages;
   bool get isGroup => group != null;
+
+  /// Identifies the chat in [ChatPreferences].
+  String get chat => isGroup ? key : title;
+  String get name => group?.name ?? title;
 
   /// What the conversation shows now, without messages that wait to be sent
   /// at a later time.
@@ -99,6 +105,8 @@ class PeepController extends ChangeNotifier {
   Timer? _saveTimer;
   Timer? _outgoingCallTimer;
   Timer? _scheduleTimer;
+  Timer? _expiryTimer;
+  Timer? _purgeTimer;
 
   AuthSession? session;
   OpenConversation? conversation;
@@ -109,6 +117,10 @@ class PeepController extends ChangeNotifier {
   bool opening = false;
   bool showCallSummary = false;
   List<GroupSummary> groups = const [];
+  Set<String> blocked = const {};
+
+  /// The message to bring into view, after the user looked it up.
+  RevealRequest? revealed;
   final List<CallHistoryEntry> callHistory = [];
   final List<String> logs = [];
   final CallSessionTracker callSession = CallSessionTracker();
@@ -192,6 +204,10 @@ class PeepController extends ChangeNotifier {
       if (!identical(_vault, vault)) return;
       chatPreferences = chosen;
       _applyMutes();
+      callHistory
+        ..clear()
+        ..addAll(await _preferences.loadCalls(opened.username));
+      await _history.purgeExpired(opened.username);
       final stored = await _history.listDirect(opened.username);
       if (!identical(_vault, vault)) return;
       _recent
@@ -202,7 +218,31 @@ class PeepController extends ChangeNotifier {
     } catch (error) {
       log('Could not load recent conversations: $error');
     }
+    _purgeTimer?.cancel();
+    _purgeTimer = Timer.periodic(
+      const Duration(minutes: 15),
+      (_) => unawaited(_purge()),
+    );
     _changed();
+  }
+
+  /// Erases disappearing messages in conversations that are closed.
+  Future<void> _purge() async {
+    final username = session?.username;
+    if (username == null) return;
+    try {
+      await _history.purgeExpired(username, open: conversation?.key);
+      final listed = await _history.listDirect(username);
+      if (session?.username != username) return;
+      final open = conversation?.title;
+      _recent.removeWhere((contact, _) => contact != open);
+      for (final item in listed) {
+        if (item.contactUsername != open) _recent[item.contactUsername] = item;
+      }
+      _changed();
+    } catch (error) {
+      log('Could not remove old messages: $error');
+    }
   }
 
   void _useServer(Uri server, AuthSession session) {
@@ -257,7 +297,8 @@ class PeepController extends ChangeNotifier {
   void _applyPrivacy() {
     _messenger
       ?..readReceipts = chatPreferences.readReceipts
-      ..typingIndicators = chatPreferences.typingIndicators;
+      ..typingIndicators = chatPreferences.typingIndicators
+      ..keepFor = chatPreferences.timers[conversation?.chat];
   }
 
   Future<void> changePassword(String current, String replacement) =>
@@ -272,7 +313,9 @@ class PeepController extends ChangeNotifier {
     _vault = null;
     _identityPublished = false;
     _sharedGroups.clear();
+    _purgeTimer?.cancel();
     session = null;
+    blocked = const {};
     chatPreferences = const ChatPreferences();
     groups = const [];
     _recent.clear();
@@ -304,9 +347,10 @@ class PeepController extends ChangeNotifier {
       do {
         _refreshAgain = false;
         await _publishIdentity();
-        final (loadedGroups, mailbox) = await (
+        final (loadedGroups, mailbox, blockedNames) = await (
           api.listGroups(),
           api.listMailbox(),
+          api.listBlocked(),
         ).wait;
         if (!identical(api, _api)) return;
         final open = conversation?.key;
@@ -315,6 +359,8 @@ class PeepController extends ChangeNotifier {
             open == 'group:${group.id}' ? group.withUnreadCount(0) : group,
         ];
         _mailbox = mailbox.where((item) => item.room != open).toList();
+        blocked = blockedNames;
+        _followOpenGroup(loadedGroups);
         _changed();
         unawaited(_shareGroupKeys(loadedGroups));
       } while (_refreshAgain);
@@ -352,16 +398,39 @@ class PeepController extends ChangeNotifier {
     }
   }
 
-  /// Re-seals known group keys for members who joined or replaced a device.
+  /// Applies a new name or member list to the open group, or closes it if this
+  /// account is no longer in it.
+  void _followOpenGroup(List<GroupSummary> loaded) {
+    final open = conversation;
+    if (open == null || !open.isGroup) return;
+    final current = loaded
+        .where((group) => 'group:${group.id}' == open.key)
+        .firstOrNull;
+    if (current != null) {
+      open.group = current;
+    } else {
+      _notice('You are no longer in ${open.name}.');
+      unawaited(closeConversation());
+    }
+  }
+
+  /// Keeps group keys current for members who joined, left or replaced a
+  /// device.
   Future<void> _shareGroupKeys(List<GroupSummary> groups) async {
     final keys = _groupKeys;
     if (keys == null) return;
     for (final group in groups) {
-      if (!_sharedGroups.add(group.id)) continue;
+      final state = '${group.id} ${group.owner} ${group.members.join(' ')}';
+      if (!_sharedGroups.add(state)) continue;
       try {
-        await keys.share(group);
+        await keys.maintain(group);
+        final open = conversation;
+        final messenger = _groupMessenger;
+        if (open?.group?.id == group.id && messenger != null) {
+          messenger.keys = await keys.load(group);
+        }
       } catch (error) {
-        _sharedGroups.remove(group.id);
+        _sharedGroups.remove(state);
         log('Could not share the key for ${group.name}: $error');
       }
     }
@@ -430,7 +499,7 @@ class PeepController extends ChangeNotifier {
       try {
         await _publishIdentity();
         await _groupKeys!.create(group);
-        _sharedGroups.add(group.id);
+        unawaited(refresh());
       } catch (error) {
         log('Group encryption setup will retry: $error');
         _notice('Group created. Encryption setup will retry on refresh.');
@@ -485,7 +554,8 @@ class PeepController extends ChangeNotifier {
     final key = 'group:${group.id}';
     final messages = await _history.load(key);
     await _publishIdentity();
-    final groupKey = await _groupKeys!.load(group);
+    final groupKeys = _groupKeys!;
+    final ring = await groupKeys.load(group);
     unawaited(_shareGroupKeys([group]));
     final opened = OpenConversation(
       key: key,
@@ -497,7 +567,8 @@ class PeepController extends ChangeNotifier {
       api: _api!,
       vault: _vault!,
       groupId: group.id,
-      groupKey: groupKey,
+      keys: ring,
+      reloadKeys: () => groupKeys.load(opened.group ?? group),
       history: messages,
       registerAttachment: registerAttachment,
       callbacks: _callbacksFor(opened),
@@ -537,6 +608,7 @@ class PeepController extends ChangeNotifier {
     _groupMessenger = group;
     _applyPrivacy();
     _releaseScheduled();
+    _removeExpired();
     _changed();
   }
 
@@ -551,6 +623,8 @@ class PeepController extends ChangeNotifier {
     _outgoingCallTimer?.cancel();
     _outgoingCallTimer = null;
     _scheduleTimer?.cancel();
+    _expiryTimer?.cancel();
+    revealed = null;
     // Close the clients while callbacks can still save what arrives.
     await _peer.disconnect();
     await _group.disconnect();
@@ -569,23 +643,28 @@ class PeepController extends ChangeNotifier {
         onMessage: (message) {
           target.messages.add(message);
           if (message.isWaiting) _releaseScheduled();
+          if (message.expiresAt != null) _removeExpired();
           _remember(target);
           _scheduleSave(target);
           if (!message.isLocal &&
               !_foreground &&
               !target.isGroup &&
-              !chatPreferences.muted.contains(target.title)) {
+              !chatPreferences.muted.contains(target.chat)) {
             unawaited(
               showIncomingMessageNotification(
                 contact: target.title,
-                preview: message.text,
+                preview: message.keepFor == null
+                    ? message.summary
+                    : 'New message',
               ).onError((error, _) => log('Could not notify: $error')),
             );
           }
           _changed();
         },
         onEvent: (event, sender) {
-          _applyEvent(target, event, sender ?? target.title);
+          event.kind == ChatEventKind.timer
+              ? _applyTimer(target, event, sender ?? target.title)
+              : _applyEvent(target, event, sender ?? target.title);
           _scheduleSave(target);
           _changed();
         },
@@ -595,7 +674,7 @@ class PeepController extends ChangeNotifier {
               .firstOrNull;
           if (message == null) return;
           _withdraw(target, message);
-          _returnedDrafts.add(message.text);
+          if (message.attachment == null) _returnedDrafts.add(message.text);
         },
         onMessageStatus: (ids, status) {
           target.messages.removeWhere(
@@ -609,6 +688,7 @@ class PeepController extends ChangeNotifier {
               target.messages[i] = message.withStatus(status);
             }
           }
+          _removeExpired();
           _scheduleSave(target);
           _changed();
         },
@@ -632,6 +712,96 @@ class PeepController extends ChangeNotifier {
       lastText: last?.summary ?? 'Scheduled message',
       updatedAt: last?.sentAt ?? DateTime.now(),
     );
+  }
+
+  /// Applies a choice of how long new messages are kept to this device.
+  void _applyTimer(OpenConversation target, ChatEvent event, String author) {
+    final seconds = int.tryParse(event.value) ?? -1;
+    if (seconds < 0 || seconds > longestTimer.inSeconds) return;
+    final keepFor = seconds == 0 ? null : Duration(seconds: seconds);
+    if (chatPreferences.timers[target.chat] == keepFor) return;
+    unawaited(
+      setChatPreferences(
+        chatPreferences.copyWith(
+          timers: {
+            for (final entry in chatPreferences.timers.entries)
+              if (entry.key != target.chat) entry.key: entry.value,
+            target.chat: ?keepFor,
+          },
+        ),
+      ),
+    );
+    final who = author == session?.username ? 'You' : author;
+    target.messages.add(
+      ChatMessage(
+        text: keepFor == null
+            ? '$who turned off disappearing messages'
+            : '$who set new messages to disappear after '
+                  '${describeDuration(keepFor)}',
+        isLocal: author == session?.username,
+        sentAt: DateTime.now(),
+        notice: true,
+      ),
+    );
+    _remember(target);
+  }
+
+  Duration? get keepFor => chatPreferences.timers[conversation?.chat];
+
+  /// Chooses for everyone in the open conversation.
+  void setKeepFor(Duration? keepFor) {
+    final target = conversation;
+    if (target == null || keepFor == this.keepFor) return;
+    final event = ChatEvent(
+      ChatEventKind.timer,
+      value: '${keepFor?.inSeconds ?? 0}',
+    );
+    _applyTimer(target, event, session!.username);
+    _scheduleSave(target);
+    _messenger?.sendEvent(event);
+    _changed();
+  }
+
+  /// Erases disappearing messages whose time is up, and wakes up again for
+  /// the next one.
+  void _removeExpired() {
+    _expiryTimer?.cancel();
+    final target = conversation;
+    if (target == null) return;
+    final now = DateTime.now();
+    final before = target.messages.length;
+    target.messages.removeWhere((message) => message.isExpired(now));
+    if (target.messages.length < before) {
+      _remember(target);
+      _scheduleSave(target);
+      _changed();
+    }
+    DateTime? next;
+    for (final message in target.messages) {
+      final at = message.expiresAt;
+      if (at != null &&
+          at.isAfter(now) &&
+          (next == null || at.isBefore(next))) {
+        next = at;
+      }
+    }
+    if (next == null) return;
+    const longest = Duration(hours: 1);
+    final wait = next.difference(now);
+    _expiryTimer = Timer(
+      wait > longest ? longest : wait + const Duration(milliseconds: 20),
+      _removeExpired,
+    );
+  }
+
+  void star(ChatMessage message) {
+    final target = conversation;
+    if (target == null) return;
+    final index = target.messages.indexWhere((m) => m.id == message.id);
+    if (index < 0) return;
+    target.messages[index] = message.withStar(!message.starred);
+    _scheduleSave(target);
+    _changed();
   }
 
   void _applyEvent(OpenConversation target, ChatEvent event, String author) {
@@ -720,8 +890,25 @@ class PeepController extends ChangeNotifier {
     );
   }
 
-  void scheduleText(String text, DateTime at) =>
-      _messenger?.sendText(text, at: at);
+  /// Sends a copy to another conversation, which is opened to show it.
+  Future<void> forward(
+    ChatMessage message, {
+    String? contact,
+    GroupSummary? group,
+  }) async {
+    if (group != null) {
+      if (conversation?.key != 'group:${group.id}') await openGroup(group);
+      if (conversation?.key != 'group:${group.id}') return;
+    } else {
+      if (conversation?.title != contact) await openDirect(contact!);
+      if (conversation?.title != contact) return;
+    }
+    if (message.attachment case final attachment?) {
+      _messenger?.sendAttachment(attachment, forwarded: true);
+    } else {
+      _messenger?.sendText(message.text, forwarded: true);
+    }
+  }
 
   /// Withdraws a scheduled message, and sends it right away if asked to.
   Future<void> cancelScheduled(ChatMessage message, {bool send = false}) async {
@@ -731,7 +918,13 @@ class PeepController extends ChangeNotifier {
     try {
       if (await messenger.cancelScheduled(message)) {
         _withdraw(target, message);
-        if (send) messenger.sendText(message.text);
+        if (send) {
+          if (message.attachment case final attachment?) {
+            messenger.sendAttachment(attachment, replyTo: message.replyTo);
+          } else {
+            messenger.sendText(message.text, replyTo: message.replyTo);
+          }
+        }
       } else {
         _notice('That message was already sent.');
       }
@@ -763,14 +956,147 @@ class PeepController extends ChangeNotifier {
   bool get contactPresent =>
       _directMessenger?.contactPresent == true || _peer.channelOpen;
 
-  void sendText(String text) => _messenger?.sendText(text);
+  void sendText(String text, {DateTime? at, ChatMessage? replyTo}) =>
+      _messenger?.sendText(text, at: at, replyTo: _quote(replyTo));
+
+  void sendAttachment(
+    AttachmentData attachment, {
+    DateTime? at,
+    ChatMessage? replyTo,
+  }) =>
+      _messenger?.sendAttachment(attachment, at: at, replyTo: _quote(replyTo));
+
+  Quote? _quote(ChatMessage? message) =>
+      message == null ? null : Quote.of(message, author: authorOf(message));
+
+  String authorOf(ChatMessage message) => message.isLocal
+      ? session!.username
+      : message.sender ?? conversation!.title;
+
   void notifyTyping() => _messenger?.notifyTyping();
 
-  Future<void> sendAttachment() async {
-    final messenger = _messenger;
-    final attachment = await pickAttachment();
-    if (attachment == null || messenger == null || messenger.closed) return;
-    messenger.sendAttachment(attachment);
+  // ----------------------------------------------------------------- groups
+
+  /// Each returns a problem to show, or null once done.
+  Future<String?> renameGroup(String name) =>
+      _changeGroup((api, group) => api.renameGroup(group.id, name.trim()));
+
+  Future<String?> addGroupMembers(Iterable<String> members) => _changeGroup(
+    (api, group) => api.addGroupMembers(group.id, members.toList()),
+  );
+
+  Future<String?> removeGroupMember(String member) =>
+      _changeGroup((api, group) => api.removeGroupMember(group.id, member));
+
+  Future<String?> _changeGroup(
+    Future<void> Function(PeepApi api, GroupSummary group) change,
+  ) async {
+    final group = conversation?.group;
+    if (group == null) return 'Open the group first.';
+    try {
+      await change(_api!, group);
+      await refresh();
+      return null;
+    } catch (error) {
+      return readableError(error);
+    }
+  }
+
+  /// Leaves the group and erases it from this device.
+  Future<void> leaveGroup(GroupSummary group) async {
+    try {
+      await _api!.removeGroupMember(group.id, session!.username);
+      groups = groups.where((known) => known.id != group.id).toList();
+      await _vault!.forgetGroupKeys(group.id);
+      await deleteChat('group:${group.id}');
+      await refresh();
+    } catch (error) {
+      _notice(readableError(error));
+    }
+  }
+
+  // ------------------------------------------------------------------ chats
+
+  /// Erases a conversation from this device. [chat] is a username or
+  /// `group:<id>`.
+  Future<void> deleteChat(String chat) async {
+    final key = chat.startsWith('group:')
+        ? chat
+        : directConversationId(session!.username, chat);
+    if (conversation?.key == key) await closeConversation();
+    await _history.delete(key);
+    _recent.remove(chat);
+    await setChatPreferences(
+      chatPreferences.copyWith(
+        pinned: {...chatPreferences.pinned}..remove(chat),
+        archived: {...chatPreferences.archived}..remove(chat),
+      ),
+    );
+  }
+
+  Future<void> setBlocked(String contact, bool block) async {
+    try {
+      await _api!.setBlocked(contact, block);
+      blocked = {...blocked}..remove(contact);
+      if (block) {
+        blocked = {...blocked, contact};
+        // Also ends the direct connection between the two devices.
+        if (conversation?.title == contact) await closeConversation();
+      }
+      _notice(block ? 'You blocked $contact.' : 'You unblocked $contact.');
+    } catch (error) {
+      _notice(readableError(error));
+    }
+    _changed();
+  }
+
+  /// Messages in any conversation that contain [query], newest first.
+  Future<List<FoundMessage>> search(String query) {
+    final wanted = query.trim().toLowerCase();
+    return _find(
+      (message) =>
+          message.text.toLowerCase().contains(wanted) ||
+          (message.attachment?.name.toLowerCase().contains(wanted) ?? false),
+    );
+  }
+
+  Future<List<FoundMessage>> starred() => _find((message) => message.starred);
+
+  Future<List<FoundMessage>> _find(bool Function(ChatMessage) test) async {
+    if (conversation case final open?) await _save(open);
+    final found = await _history.find(session!.username, test);
+    return [
+      for (final item in found)
+        if (nameOf(item.conversation) != null) item,
+    ];
+  }
+
+  /// The name of a stored conversation, or null for a group left earlier.
+  String? nameOf(String conversation) {
+    if (conversation.startsWith('group:')) {
+      return _groupOf(conversation)?.name;
+    }
+    final [_, first, second] = conversation.split(':');
+    return first == session?.username ? second : first;
+  }
+
+  GroupSummary? _groupOf(String conversation) =>
+      groups.where((group) => 'group:${group.id}' == conversation).firstOrNull;
+
+  void reveal(String message) {
+    revealed = RevealRequest(message);
+    _changed();
+  }
+
+  Future<void> openFound(FoundMessage found) async {
+    if (conversation?.key != found.conversation) {
+      final group = _groupOf(found.conversation);
+      group != null
+          ? await openGroup(group)
+          : await openDirect(nameOf(found.conversation)!);
+    }
+    final id = found.message.id;
+    if (id != null) reveal(id);
   }
 
   Future<String?> safetyNumber() async =>
@@ -927,7 +1253,7 @@ class PeepController extends ChangeNotifier {
         _outgoingCallTimer = null;
       }
       final previous = callSession.summary;
-      callSession.update(state, title: open.title, group: group);
+      callSession.update(state, title: open.name, group: group);
       final summary = callSession.summary;
       if (summary != null && !identical(summary, previous)) {
         showCallSummary = true;
@@ -941,6 +1267,11 @@ class PeepController extends ChangeNotifier {
             startedAt: summary.startedAt,
             outgoing: summary.outgoing,
           ),
+        );
+        unawaited(
+          _preferences
+              .saveCalls(session!.username, callHistory)
+              .onError((error, _) => log('Could not save the call: $error')),
         );
       }
     }
@@ -996,6 +1327,8 @@ class PeepController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _outgoingCallTimer?.cancel();
+    _purgeTimer?.cancel();
+    _expiryTimer?.cancel();
     _inbox?.dispose();
     unawaited(_peer.disconnect());
     unawaited(_group.disconnect());

@@ -1,6 +1,12 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../media/voice_recorder.dart';
+import '../models/call_session.dart' show formatCallDuration;
+import '../models/chat_preferences.dart' show describeDuration;
 import '../peer.dart';
 import 'chat_backdrop.dart';
 import 'interaction_feedback.dart';
@@ -30,6 +36,8 @@ class ConversationHeader extends StatelessWidget {
     this.muted = false,
     this.onTogglePin,
     this.onToggleMute,
+    this.menu = const {},
+    this.onDetails,
   });
 
   final String room;
@@ -54,6 +62,12 @@ class ConversationHeader extends StatelessWidget {
   final bool muted;
   final VoidCallback? onTogglePin;
   final VoidCallback? onToggleMute;
+
+  /// Further actions for the options menu.
+  final Map<String, VoidCallback> menu;
+
+  /// Opens what there is to know about the group.
+  final VoidCallback? onDetails;
   final VoidCallback onBack;
   final VoidCallback onReconnect;
   final VoidCallback onStartCall;
@@ -80,38 +94,42 @@ class ConversationHeader extends StatelessWidget {
         PeepAvatar(label: room, radius: 19, group: group),
         const SizedBox(width: 12),
         Expanded(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                room,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    margin: const EdgeInsets.only(right: 6),
-                    decoration: BoxDecoration(
-                      color: statusColor,
-                      shape: BoxShape.circle,
+          child: InkWell(
+            onTap: onDetails,
+            borderRadius: BorderRadius.circular(10),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  room,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      margin: const EdgeInsets.only(right: 6),
+                      decoration: BoxDecoration(
+                        color: statusColor,
+                        shape: BoxShape.circle,
+                      ),
                     ),
-                  ),
-                  Flexible(
-                    child: Text(
-                      peer.isEmpty ? statusLabel : '$peer · $statusLabel',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    Flexible(
+                      child: Text(
+                        peer.isEmpty ? statusLabel : '$peer · $statusLabel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
         if (onSecurity != null)
@@ -156,6 +174,8 @@ class ConversationHeader extends StatelessWidget {
                 value: onToggleMute,
                 child: Text(muted ? 'Unmute chat' : 'Mute chat'),
               ),
+            for (final MapEntry(:key, :value) in menu.entries)
+              PopupMenuItem(value: value, child: Text(key)),
             if (canReconnect)
               PopupMenuItem(
                 value: onReconnect,
@@ -195,9 +215,14 @@ class ConversationPanel extends StatefulWidget {
     this.scheduledCount = 0,
     this.onSchedule,
     this.onShowScheduled,
-    this.onReact,
-    this.onEdit,
-    this.onDelete,
+    this.actions = const MessageActions(),
+    this.replyTo,
+    this.replyAuthor = '',
+    this.onCancelReply,
+    this.onAttachMedia,
+    this.onVoice,
+    this.keepFor,
+    this.reveal,
   });
 
   final List<ChatMessage> messages;
@@ -230,10 +255,24 @@ class ConversationPanel extends StatefulWidget {
   /// Asks when to send the text in the composer.
   final VoidCallback? onSchedule;
   final VoidCallback? onShowScheduled;
-  final void Function(ChatMessage message, String emoji)? onReact;
-  final void Function(ChatMessage message, String text)? onEdit;
-  final void Function(ChatMessage message, {required bool forEveryone})?
-  onDelete;
+  final MessageActions actions;
+
+  /// The message that the next one answers, if the user chose one.
+  final ChatMessage? replyTo;
+  final String replyAuthor;
+  final VoidCallback? onCancelReply;
+
+  /// Offers photos and videos separately from other files.
+  final VoidCallback? onAttachMedia;
+
+  /// Receives a finished voice message.
+  final ValueChanged<AttachmentData>? onVoice;
+
+  /// How long messages sent now are kept, if they disappear.
+  final Duration? keepFor;
+
+  /// Scrolls to a message each time this changes.
+  final RevealRequest? reveal;
 
   @override
   State<ConversationPanel> createState() => _ConversationPanelState();
@@ -241,6 +280,17 @@ class ConversationPanel extends StatefulWidget {
 
 class _ConversationPanelState extends State<ConversationPanel> {
   final _composerFocus = FocusNode(debugLabel: 'Message composer');
+  final _highlightKey = GlobalKey();
+  String? _highlighted;
+  Timer? _highlightTimer;
+
+  /// Rows of the message list that are laid out right now.
+  final _rows = <_RowState>{};
+
+  VoiceRecorder? _recorder;
+  Timer? _recordingTimer;
+  DateTime? _recordingSince;
+  bool _startingRecording = false;
   final _searchFocus = FocusNode(debugLabel: 'Search messages');
   final _search = TextEditingController();
   bool _searching = false;
@@ -262,7 +312,7 @@ class _ConversationPanelState extends State<ConversationPanel> {
     _messageCount = widget.messages.length;
     widget.scrollController.addListener(_onScroll);
     widget.searchRequests?.addListener(_toggleSearch);
-    _scrollLatest(animate: false);
+    widget.reveal == null ? _scrollLatest(animate: false) : _reveal();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Ready to type, without raising a phone's keyboard.
       if (mounted && _desktop) _composerFocus.requestFocus();
@@ -275,6 +325,10 @@ class _ConversationPanelState extends State<ConversationPanel> {
     if (oldWidget.scrollController != widget.scrollController) {
       oldWidget.scrollController.removeListener(_onScroll);
       widget.scrollController.addListener(_onScroll);
+    }
+    if (widget.reveal != null && widget.reveal != oldWidget.reveal) _reveal();
+    if (widget.replyTo != null && widget.replyTo?.id != oldWidget.replyTo?.id) {
+      _composerFocus.requestFocus();
     }
     if (widget.messages.length > _messageCount) {
       final added = widget.messages.skip(_messageCount);
@@ -291,6 +345,9 @@ class _ConversationPanelState extends State<ConversationPanel> {
   void dispose() {
     widget.scrollController.removeListener(_onScroll);
     widget.searchRequests?.removeListener(_toggleSearch);
+    _highlightTimer?.cancel();
+    _recordingTimer?.cancel();
+    unawaited(_recorder?.dispose());
     _composerFocus.dispose();
     _searchFocus.dispose();
     _search.dispose();
@@ -339,6 +396,58 @@ class _ConversationPanelState extends State<ConversationPanel> {
       if (attempts > 1) _settleAtLatest(attempts - 1);
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// Scrolls until the wanted message is laid out. Only then is its exact
+  /// position known, so this approaches it step by step.
+  Future<void> _reveal() async {
+    final id = widget.reveal!.message;
+    _highlightTimer?.cancel();
+    _highlightTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _highlighted = null);
+    });
+    // The caller may be building right now.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    if (_searching) _toggleSearch();
+    setState(() => _highlighted = id);
+    var limit = double.maxFinite;
+    bool? wasBelow;
+    for (var attempt = 0; attempt < 60; attempt++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !widget.scrollController.hasClients) return;
+      final target = _highlightKey.currentContext;
+      if (target != null && target.mounted) {
+        await Scrollable.ensureVisible(target, alignment: .4);
+        return;
+      }
+      final index = widget.messages.indexWhere((m) => m.id == id);
+      if (index < 0) {
+        showPeepFeedback(context, 'That message is no longer here.');
+        return;
+      }
+      final position = widget.scrollController.position;
+      final shown = [for (final row in _rows) row.widget.index];
+      if (shown.isEmpty) return;
+      // As far as the rows in between would take if they were like these, but
+      // half as far each time that turned out to be too much.
+      final below = index > shown.reduce(max);
+      final rows = below
+          ? index - shown.reduce(max)
+          : shown.reduce(min) - index;
+      final screen = position.viewportDimension * .9;
+      if (wasBelow != null && below != wasBelow) limit = max(screen, limit / 2);
+      wasBelow = below;
+      final step = (rows * position.viewportDimension / shown.length).clamp(
+        screen,
+        limit,
+      );
+      final next = position.pixels + (below ? step : -step);
+      position.jumpTo(
+        next.clamp(position.minScrollExtent, position.maxScrollExtent),
+      );
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
   }
 
   void _toggleSearch() {
@@ -410,18 +519,6 @@ class _ConversationPanelState extends State<ConversationPanel> {
     return KeyEventResult.ignored;
   }
 
-  void _quote(ChatMessage message) {
-    final text = message.attachment?.name ?? message.text;
-    final quote = text.split('\n').map((line) => '> $line').join('\n');
-    final previous = widget.messageController.text;
-    final next = '$quote\n\n$previous';
-    widget.messageController.value = TextEditingValue(
-      text: next,
-      selection: TextSelection.collapsed(offset: next.length),
-    );
-    _composerFocus.requestFocus();
-  }
-
   Widget _messageList(List<ChatMessage> messages) {
     if (messages.isEmpty) {
       return _searching && _search.text.trim().isNotEmpty
@@ -456,37 +553,46 @@ class _ConversationPanelState extends State<ConversationPanel> {
           final newDay =
               previous == null || !_sameDay(previous.sentAt, message.sentAt);
           final first = newDay || !_sameRun(previous, message);
-          return Column(
-            children: [
-              if (newDay)
-                Padding(
-                  padding: EdgeInsets.only(
-                    top: previous == null ? 0 : 20,
-                    bottom: 4,
-                  ),
-                  child: Text(
-                    _dateLabel(context, message.sentAt),
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w600,
+          return _Row(
+            index: index,
+            rows: _rows,
+            child: Column(
+              children: [
+                if (newDay)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      top: previous == null ? 0 : 20,
+                      bottom: 4,
+                    ),
+                    child: Text(
+                      _dateLabel(context, message.sentAt),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                ),
-              Padding(
-                padding: EdgeInsets.only(top: first ? 12 : 2),
-                child: MessageBubble(
-                  key: message.id == null ? null : ValueKey(message.id),
-                  message: message,
-                  username: widget.username,
-                  showSender: widget.group && first,
-                  last: next == null || !_sameRun(message, next),
-                  selectable: _desktop,
-                  onQuote: widget.canType ? () => _quote(message) : null,
-                  onReact: widget.onReact,
-                  onEdit: widget.onEdit,
-                  onDelete: widget.onDelete,
-                ),
-              ),
-            ],
+                if (message.notice)
+                  _NoticeLine(message.text)
+                else
+                  Padding(
+                    key: message.id != null && message.id == _highlighted
+                        ? _highlightKey
+                        : null,
+                    padding: EdgeInsets.only(top: first ? 12 : 2),
+                    child: MessageBubble(
+                      key: message.id == null ? null : ValueKey(message.id),
+                      highlighted:
+                          message.id != null && message.id == _highlighted,
+                      message: message,
+                      username: widget.username,
+                      showSender: widget.group && first,
+                      last: next == null || !_sameRun(message, next),
+                      selectable: _desktop,
+                      actions: widget.actions,
+                    ),
+                  ),
+              ],
+            ),
           );
         },
       ),
@@ -679,108 +785,298 @@ class _ConversationPanelState extends State<ConversationPanel> {
     );
   }
 
+  Future<void> _startRecording() async {
+    if (_startingRecording) return;
+    _startingRecording = true;
+    final recorder = _recorder ??= VoiceRecorder();
+    try {
+      await recorder.start();
+    } catch (error) {
+      debugPrint('Recording failed: $error');
+      if (mounted) {
+        showPeepFeedback(
+          context,
+          error is StateError
+              ? error.message
+              : 'Could not record. Check that Peep may use the microphone.',
+        );
+      }
+      return;
+    } finally {
+      _startingRecording = false;
+    }
+    if (!mounted) return;
+    setState(() => _recordingSince = DateTime.now());
+    _recordingTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (_recorded >= VoiceRecorder.longest) {
+        unawaited(_finishRecording(send: true));
+      } else {
+        setState(() {});
+      }
+    });
+  }
+
+  Duration get _recorded => _recordingSince == null
+      ? Duration.zero
+      : DateTime.now().difference(_recordingSince!);
+
+  Future<void> _finishRecording({required bool send}) async {
+    if (_recordingSince == null) return;
+    // A tap that ended at once was a mistake.
+    final worthSending = send && _recorded >= const Duration(milliseconds: 600);
+    final onVoice = widget.onVoice;
+    _recordingTimer?.cancel();
+    setState(() => _recordingSince = null);
+    try {
+      if (!worthSending) {
+        await _recorder?.cancel();
+        return;
+      }
+      final voice = await _recorder?.stop();
+      // Never into another chat that was opened in the meantime.
+      if (voice != null && mounted) onVoice?.call(voice);
+    } catch (_) {
+      if (mounted) {
+        showPeepFeedback(context, 'Could not record the voice message.');
+      }
+    }
+  }
+
+  Widget _recordingBar(BuildContext context) => Row(
+    children: [
+      IconButton(
+        tooltip: 'Discard recording',
+        onPressed: () => _finishRecording(send: false),
+        color: context.peep.danger,
+        icon: const Icon(Icons.delete_outline_rounded),
+      ),
+      const SizedBox(width: 6),
+      Icon(Icons.mic_rounded, size: 20, color: context.peep.danger),
+      const SizedBox(width: 8),
+      Expanded(child: Text('Recording ${formatCallDuration(_recorded)}')),
+      IconButton(
+        tooltip: 'Send voice message',
+        onPressed: () => _finishRecording(send: true),
+        style: IconButton.styleFrom(
+          backgroundColor: context.peep.accent,
+          foregroundColor: PeepColors.ink,
+        ),
+        icon: const Icon(Icons.arrow_upward_rounded),
+      ),
+    ],
+  );
+
+  Widget _replyPreview(BuildContext context, ChatMessage message) => Padding(
+    padding: const EdgeInsets.fromLTRB(8, 4, 0, 4),
+    child: Row(
+      children: [
+        Expanded(
+          child: QuoteCard(
+            author: widget.replyAuthor,
+            text: message.summary,
+            color: context.peep.ink,
+            // Follows the corners of the field around it.
+            radius: 12,
+          ),
+        ),
+        IconButton(
+          tooltip: 'Cancel reply',
+          onPressed: widget.onCancelReply,
+          color: context.peep.muted,
+          icon: const Icon(Icons.close_rounded),
+        ),
+      ],
+    ),
+  );
+
+  Widget _attachButton(BuildContext context) {
+    final busy = widget.attachmentBusy;
+    final icon = Icon(
+      busy ? Icons.hourglass_top_rounded : Icons.add_rounded,
+      color: context.peep.muted,
+    );
+    final enabled = widget.canAttach && !busy;
+    final tooltip = busy ? 'Preparing attachment…' : 'Attach a file';
+    final onMedia = widget.onAttachMedia;
+    if (onMedia == null) {
+      return IconButton(
+        tooltip: tooltip,
+        onPressed: enabled ? widget.onAttach : null,
+        icon: icon,
+      );
+    }
+    return PopupMenuButton<VoidCallback>(
+      tooltip: tooltip,
+      enabled: enabled,
+      icon: icon,
+      position: PopupMenuPosition.over,
+      onSelected: (action) => action(),
+      itemBuilder: (_) => [
+        PopupMenuItem(value: onMedia, child: const Text('Photo or video')),
+        PopupMenuItem(value: widget.onAttach, child: const Text('File')),
+      ],
+    );
+  }
+
   Widget _composer(BuildContext context) => Container(
     padding: const EdgeInsets.all(4),
     decoration: BoxDecoration(
       color: context.peep.well,
       borderRadius: BorderRadius.circular(26),
     ),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          tooltip: widget.attachmentBusy
-              ? 'Preparing attachment…'
-              : 'Attach audio or video',
-          onPressed: widget.canAttach && !widget.attachmentBusy
-              ? widget.onAttach
-              : null,
-          color: context.peep.muted,
-          icon: Icon(
-            widget.attachmentBusy
-                ? Icons.hourglass_top_rounded
-                : Icons.add_rounded,
-          ),
-        ),
-        Expanded(
-          // As tall as the buttons, with a single line centred between them.
-          child: Container(
-            constraints: const BoxConstraints(
-              minHeight: kMinInteractiveDimension,
-            ),
-            alignment: Alignment.center,
-            child: Focus(
-              onKeyEvent: _composerKey,
-              child: TextField(
-                controller: widget.messageController,
-                focusNode: _composerFocus,
-                enabled: widget.canType,
-                minLines: 1,
-                maxLines: 6,
-                textCapitalization: TextCapitalization.sentences,
-                textInputAction: _desktop
-                    ? TextInputAction.newline
-                    : TextInputAction.send,
-                onSubmitted: (_) => _send(),
-                decoration: const InputDecoration(
-                  hintText: 'Message',
-                  filled: false,
-                  isDense: true,
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  disabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  contentPadding: EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 12,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-        ValueListenableBuilder<TextEditingValue>(
-          valueListenable: widget.messageController,
-          builder: (context, value, _) {
-            final ready =
-                widget.canType &&
-                value.text.trim().isNotEmpty &&
-                value.composing.isCollapsed;
-            final send = PeepPress(
-              enabled: ready,
-              child: IconButton(
-                tooltip: widget.canSend ? 'Send' : 'Queue until connected',
-                onPressed: ready ? _send : null,
-                style: IconButton.styleFrom(
-                  backgroundColor: context.peep.accent,
-                  foregroundColor: PeepColors.ink,
-                  disabledBackgroundColor: Colors.transparent,
-                  disabledForegroundColor: context.peep.muted,
-                ),
-                icon: const Icon(Icons.arrow_upward_rounded),
-              ),
-            );
-            if (!ready || widget.onSchedule == null) return send;
-            return Row(
-              children: [
-                IconButton(
-                  tooltip: 'Schedule message',
-                  onPressed: widget.onSchedule,
-                  color: context.peep.muted,
-                  icon: const Icon(Icons.schedule_rounded),
-                ),
-                send,
-              ],
-            );
-          },
-        ),
+        if (widget.replyTo case final message?) _replyPreview(context, message),
+        _recordingSince == null ? _inputRow(context) : _recordingBar(context),
       ],
+    ),
+  );
+
+  Widget _inputRow(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.end,
+    children: [
+      _attachButton(context),
+      Expanded(
+        // As tall as the buttons, with a single line centred between them.
+        child: Container(
+          constraints: const BoxConstraints(
+            minHeight: kMinInteractiveDimension,
+          ),
+          alignment: Alignment.center,
+          child: Focus(
+            onKeyEvent: _composerKey,
+            child: TextField(
+              controller: widget.messageController,
+              focusNode: _composerFocus,
+              enabled: widget.canType,
+              minLines: 1,
+              maxLines: 6,
+              textCapitalization: TextCapitalization.sentences,
+              textInputAction: _desktop
+                  ? TextInputAction.newline
+                  : TextInputAction.send,
+              onSubmitted: (_) => _send(),
+              decoration: InputDecoration(
+                hintText: widget.keepFor == null || !widget.canType
+                    ? 'Message'
+                    : 'Disappears after '
+                          '${describeDuration(widget.keepFor!)}',
+                hintMaxLines: 1,
+                filled: false,
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 12,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: widget.messageController,
+        builder: (context, value, _) {
+          final ready =
+              widget.canType &&
+              value.text.trim().isNotEmpty &&
+              value.composing.isCollapsed;
+          if (value.text.isEmpty && widget.canType && widget.onVoice != null) {
+            return IconButton(
+              tooltip: 'Record a voice message',
+              onPressed: _startRecording,
+              color: context.peep.muted,
+              icon: const Icon(Icons.mic_none_rounded),
+            );
+          }
+          final send = PeepPress(
+            enabled: ready,
+            child: IconButton(
+              tooltip: widget.canSend ? 'Send' : 'Queue until connected',
+              onPressed: ready ? _send : null,
+              style: IconButton.styleFrom(
+                backgroundColor: context.peep.accent,
+                foregroundColor: PeepColors.ink,
+                disabledBackgroundColor: Colors.transparent,
+                disabledForegroundColor: context.peep.muted,
+              ),
+              icon: const Icon(Icons.arrow_upward_rounded),
+            ),
+          );
+          if (!ready || widget.onSchedule == null) return send;
+          return Row(
+            children: [
+              IconButton(
+                tooltip: 'Schedule message',
+                onPressed: widget.onSchedule,
+                color: context.peep.muted,
+                icon: const Icon(Icons.schedule_rounded),
+              ),
+              send,
+            ],
+          );
+        },
+      ),
+    ],
+  );
+}
+
+/// Keeps itself in [rows] while the list has it laid out.
+class _Row extends StatefulWidget {
+  const _Row({required this.index, required this.rows, required this.child});
+
+  final int index;
+  final Set<_RowState> rows;
+  final Widget child;
+
+  @override
+  State<_Row> createState() => _RowState();
+}
+
+class _RowState extends State<_Row> {
+  @override
+  void initState() {
+    super.initState();
+    widget.rows.add(this);
+  }
+
+  @override
+  void dispose() {
+    widget.rows.remove(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// Something that happened to the conversation, such as a new timer.
+class _NoticeLine extends StatelessWidget {
+  const _NoticeLine(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 24),
+    child: Center(
+      child: Text(
+        text,
+        textAlign: TextAlign.center,
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
     ),
   );
 }
 
 /// Messages in a run share one tail and one sender name.
 bool _sameRun(ChatMessage first, ChatMessage second) =>
+    !first.notice &&
+    !second.notice &&
     first.isLocal == second.isLocal &&
     first.sender == second.sender &&
     _sameDay(first.sentAt, second.sentAt) &&
@@ -790,6 +1086,7 @@ bool _sameDay(DateTime first, DateTime second) =>
     first.year == second.year &&
     first.month == second.month &&
     first.day == second.day;
+
 String _dateLabel(BuildContext context, DateTime time) {
   final now = DateTime.now();
   if (_sameDay(now, time)) return 'Today';

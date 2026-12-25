@@ -4,11 +4,38 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../peer.dart';
+import 'attachment_view.dart';
 import 'interaction_feedback.dart';
+import 'message_text.dart';
 import 'peep_theme.dart';
+import 'time_format.dart';
 
 /// Offered in every message menu.
 const quickReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+/// What the menu of a message can do. Missing actions are not offered.
+class MessageActions {
+  const MessageActions({
+    this.onReply,
+    this.onReact,
+    this.onForward,
+    this.onStar,
+    this.onEdit,
+    this.onDelete,
+    this.onShowQuoted,
+  });
+
+  final ValueChanged<ChatMessage>? onReply;
+  final void Function(ChatMessage message, String emoji)? onReact;
+  final ValueChanged<ChatMessage>? onForward;
+  final ValueChanged<ChatMessage>? onStar;
+  final void Function(ChatMessage message, String text)? onEdit;
+  final void Function(ChatMessage message, {required bool forEveryone})?
+  onDelete;
+
+  /// Brings the message that another one answers into view.
+  final ValueChanged<String>? onShowQuoted;
+}
 
 class MessageBubble extends StatefulWidget {
   const MessageBubble({
@@ -18,10 +45,8 @@ class MessageBubble extends StatefulWidget {
     required this.last,
     required this.selectable,
     this.username = '',
-    this.onQuote,
-    this.onReact,
-    this.onEdit,
-    this.onDelete,
+    this.actions = const MessageActions(),
+    this.highlighted = false,
   });
 
   final ChatMessage message;
@@ -35,11 +60,10 @@ class MessageBubble extends StatefulWidget {
 
   /// The signed-in user, to tell their reactions apart.
   final String username;
-  final VoidCallback? onQuote;
-  final void Function(ChatMessage message, String emoji)? onReact;
-  final void Function(ChatMessage message, String text)? onEdit;
-  final void Function(ChatMessage message, {required bool forEveryone})?
-  onDelete;
+  final MessageActions actions;
+
+  /// Marks a message the user just looked up.
+  final bool highlighted;
 
   @override
   State<MessageBubble> createState() => _MessageBubbleState();
@@ -51,26 +75,50 @@ class _MessageBubbleState extends State<MessageBubble> {
   Offset _pressedAt = Offset.zero;
 
   ChatMessage get message => widget.message;
+  MessageActions get _on => widget.actions;
 
   List<PopupMenuEntry<VoidCallback>> _actions(BuildContext context) {
     // Messages from before Peep used identifiers cannot be referred to.
     final known = message.id != null && !message.deleted;
+    final attachment = message.attachment;
+    final available = !message.deleted && (attachment?.isStored ?? true);
+    final link = attachment == null ? linksIn(message.text).firstOrNull : null;
     return [
-      if (widget.onReact case final onReact? when known)
+      if (_on.onReact case final onReact? when known)
         _ReactionRow(
           chosen: message.reactions[widget.username],
           onChosen: (emoji) => onReact(message, emoji),
         ),
-      if (!message.deleted)
+      if (_on.onReply case final onReply? when known)
+        PopupMenuItem(
+          value: () => onReply(message),
+          child: const Text('Reply'),
+        ),
+      if (_on.onForward case final onForward? when available)
+        PopupMenuItem(
+          value: () => onForward(message),
+          child: const Text('Forward'),
+        ),
+      if (link != null)
+        PopupMenuItem(
+          value: () => openLink(context, link),
+          child: const Text('Open link'),
+        ),
+      if (attachment != null && available)
+        PopupMenuItem(
+          value: () => saveToDevice(this.context, attachment),
+          child: const Text('Save to device'),
+        ),
+      if (attachment == null && !message.deleted)
         PopupMenuItem(value: _copy, child: const Text('Copy message')),
-      if (widget.onQuote case final onQuote? when !message.deleted)
-        PopupMenuItem(value: onQuote, child: const Text('Quote in reply')),
-      if (widget.onEdit != null &&
-          known &&
-          message.isLocal &&
-          message.attachment == null)
+      if (_on.onStar case final onStar? when known)
+        PopupMenuItem(
+          value: () => onStar(message),
+          child: Text(message.starred ? 'Remove star' : 'Star'),
+        ),
+      if (_on.onEdit != null && known && message.isLocal && attachment == null)
         PopupMenuItem(value: _edit, child: const Text('Edit')),
-      if (widget.onDelete != null)
+      if (_on.onDelete != null)
         PopupMenuItem(value: _delete, child: const Text('Delete')),
     ];
   }
@@ -81,7 +129,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       builder: (_) => _EditMessageDialog(text: message.text),
     );
     if (mounted && text != null && text != message.text) {
-      widget.onEdit!(message, text);
+      _on.onEdit!(message, text);
     }
   }
 
@@ -119,15 +167,13 @@ class _MessageBubbleState extends State<MessageBubble> {
       ),
     );
     if (mounted && forEveryone != null) {
-      widget.onDelete!(message, forEveryone: forEveryone);
+      _on.onDelete!(message, forEveryone: forEveryone);
     }
   }
 
   Future<void> _copy() async {
     try {
-      await Clipboard.setData(
-        ClipboardData(text: message.attachment?.name ?? message.text),
-      );
+      await Clipboard.setData(ClipboardData(text: message.text));
       if (mounted) showPeepFeedback(context, 'Copied to clipboard');
     } catch (_) {
       if (mounted) showPeepFeedback(context, 'Could not copy the message.');
@@ -148,22 +194,41 @@ class _MessageBubbleState extends State<MessageBubble> {
     if (mounted) action?.call();
   }
 
+  /// A photo without any words needs no more than a frame.
+  bool get _onlyPhoto =>
+      (message.attachment?.isImage ?? false) &&
+      message.attachment!.isStored &&
+      !message.deleted &&
+      !message.forwarded &&
+      message.replyTo == null &&
+      !(widget.showSender && !message.isLocal);
+
   @override
   Widget build(BuildContext context) {
     final local = message.isLocal;
     const round = Radius.circular(18);
     final tail = widget.last ? const Radius.circular(5) : round;
+    final corners = BorderRadius.only(
+      topLeft: round,
+      topRight: round,
+      bottomLeft: local ? round : tail,
+      bottomRight: local ? tail : round,
+    );
     final box = Container(
-      padding: const EdgeInsets.fromLTRB(14, 9, 12, 9),
+      padding: _onlyPhoto
+          ? const EdgeInsets.all(5)
+          : const EdgeInsets.fromLTRB(14, 9, 12, 9),
       decoration: BoxDecoration(
         color: local ? context.peep.bubble : context.peep.well,
-        borderRadius: BorderRadius.only(
-          topLeft: round,
-          topRight: round,
-          bottomLeft: local ? round : tail,
-          bottomRight: local ? tail : round,
-        ),
+        borderRadius: corners,
       ),
+      // In front, so that the bubble keeps its size.
+      foregroundDecoration: widget.highlighted
+          ? BoxDecoration(
+              border: Border.all(color: context.peep.ink, width: 2),
+              borderRadius: corners,
+            )
+          : null,
       child: message.deleted ? _deletedNote(context) : _content(context),
     );
     Widget withReactions(Widget bubble) => message.reactions.isEmpty
@@ -233,9 +298,9 @@ class _MessageBubbleState extends State<MessageBubble> {
             container: true,
             button: true,
             label: '$emoji from ${names.join(', ')}',
-            onTap: widget.onReact == null
+            onTap: _on.onReact == null
                 ? null
-                : () => widget.onReact!(message, emoji),
+                : () => _on.onReact!(message, emoji),
             excludeSemantics: true,
             child: Tooltip(
               message: names.join(', '),
@@ -248,9 +313,9 @@ class _MessageBubbleState extends State<MessageBubble> {
                 ),
                 child: InkWell(
                   customBorder: const StadiumBorder(),
-                  onTap: widget.onReact == null
+                  onTap: _on.onReact == null
                       ? null
-                      : () => widget.onReact!(message, emoji),
+                      : () => _on.onReact!(message, emoji),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 9,
@@ -299,13 +364,57 @@ class _MessageBubbleState extends State<MessageBubble> {
     final local = message.isLocal;
     final ink = local ? context.peep.onBubble : context.peep.ink;
     final attachment = message.attachment;
-    final style = TextStyle(
-      color: ink,
-      fontSize: context.peep.messageSize,
-      height: 1.4,
+    final details = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (shown, icon, label) in [
+          (message.starred, Icons.star_rounded, 'Starred'),
+          (
+            message.keepFor != null,
+            Icons.timer_outlined,
+            'Disappearing message',
+          ),
+        ])
+          if (shown)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Icon(
+                icon,
+                size: 14,
+                semanticLabel: label,
+                color: local ? ink.withValues(alpha: .75) : context.peep.muted,
+              ),
+            ),
+        Tooltip(
+          message: MaterialLocalizations.of(
+            context,
+          ).formatFullDate(message.sentAt),
+          child: Text(
+            message.edited
+                ? 'Edited ${clockTime(context, message.sentAt)}'
+                : clockTime(context, message.sentAt),
+            style: TextStyle(
+              color: local ? ink.withValues(alpha: .75) : context.peep.muted,
+              fontSize: 11.5,
+              height: 1.6,
+            ),
+          ),
+        ),
+        if (local && message.status != null) ...[
+          const SizedBox(width: 4),
+          _DeliveryMark(status: message.status!),
+        ],
+      ],
     );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    final text = MessageText(
+      message.text,
+      color: ink,
+      selectable: widget.selectable,
+    );
+    final content = Column(
+      crossAxisAlignment: message.replyTo != null && attachment == null
+          ? CrossAxisAlignment.stretch
+          : CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (widget.showSender && !local && message.sender != null)
@@ -320,57 +429,134 @@ class _MessageBubbleState extends State<MessageBubble> {
               ),
             ),
           ),
-        // The time sits beside short messages and drops below long ones.
-        Wrap(
-          alignment: WrapAlignment.end,
-          crossAxisAlignment: WrapCrossAlignment.end,
-          spacing: 10,
-          runSpacing: 2,
-          children: [
-            if (attachment != null)
-              _AttachmentBubble(attachment: attachment, color: ink)
-            else
-              // On the web, SelectableText exposes an empty field to screen
-              // readers, so the text is provided explicitly.
-              Semantics(
-                container: true,
-                label: message.text,
-                excludeSemantics: true,
-                child: widget.selectable
-                    ? SelectableText(message.text, style: style)
-                    : Text(message.text, style: style),
+        if (message.forwarded)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 3),
+            child: Text(
+              'Forwarded',
+              style: TextStyle(
+                color: ink.withValues(alpha: .75),
+                fontSize: 12.5,
+                fontStyle: FontStyle.italic,
               ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Tooltip(
-                  message: MaterialLocalizations.of(
-                    context,
-                  ).formatFullDate(message.sentAt),
-                  child: Text(
-                    message.edited
-                        ? 'Edited ${_compactTime(message.sentAt)}'
-                        : _compactTime(message.sentAt),
-                    style: TextStyle(
-                      color: local
-                          ? ink.withValues(alpha: .75)
-                          : context.peep.muted,
-                      fontSize: 11.5,
-                      height: 1.6,
-                    ),
-                  ),
-                ),
-                if (local && message.status != null) ...[
-                  const SizedBox(width: 4),
-                  _DeliveryMark(status: message.status!),
-                ],
-              ],
             ),
-          ],
-        ),
+          ),
+        if (message.replyTo case final quote?)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: QuoteCard(
+              author: quote.author == widget.username ? 'You' : quote.author,
+              text: quote.text,
+              color: ink,
+              onTap: _on.onShowQuoted == null
+                  ? null
+                  : () => _on.onShowQuoted!(quote.id),
+            ),
+          ),
+        if (attachment != null)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AttachmentView(attachment: attachment, color: ink),
+              Padding(
+                padding: _onlyPhoto
+                    ? const EdgeInsets.fromLTRB(9, 3, 7, 1)
+                    : const EdgeInsets.only(top: 2),
+                child: details,
+              ),
+            ],
+          )
+        else if (message.replyTo != null) ...[
+          text,
+          Align(alignment: Alignment.centerRight, child: details),
+        ] else
+          // The time sits beside short messages and drops below long ones.
+          Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.end,
+            spacing: 10,
+            runSpacing: 2,
+            children: [text, details],
+          ),
       ],
     );
+    // A reply is as wide as its widest part, with the time at its edge.
+    return message.replyTo != null && attachment == null
+        ? IntrinsicWidth(child: content)
+        : content;
   }
+}
+
+/// The message being answered: a bar in its author's colour, their name and
+/// the start of what they wrote.
+class QuoteCard extends StatelessWidget {
+  const QuoteCard({
+    super.key,
+    required this.author,
+    required this.text,
+    required this.color,
+    this.radius = 8,
+    this.onTap,
+  });
+
+  final String author;
+  final String text;
+  final Color color;
+  final double radius;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    button: onTap != null,
+    label: 'Reply to $author: $text',
+    onTap: onTap,
+    excludeSemantics: true,
+    child: Material(
+      color: color.withValues(alpha: .08),
+      borderRadius: BorderRadius.circular(radius),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(10, 6, 12, 6),
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(color: color.withValues(alpha: .6), width: 3),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                author,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 13,
+                  height: 1.35,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Text(
+                text,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: color.withValues(alpha: .85),
+                  fontSize: 13,
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 /// Emoji side by side in place of a menu item.
@@ -395,7 +581,7 @@ class _ReactionRowState extends State<_ReactionRow> {
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 6),
     child: Row(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
         for (final emoji in quickReactions)
           IconButton(
@@ -495,73 +681,3 @@ class _DeliveryMark extends StatelessWidget {
     );
   }
 }
-
-class _AttachmentBubble extends StatelessWidget {
-  const _AttachmentBubble({required this.attachment, required this.color});
-
-  final AttachmentData attachment;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final mediaHeight = attachment.isVideo ? 220.0 : 48.0;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              attachment.isVideo
-                  ? Icons.movie_outlined
-                  : Icons.audio_file_outlined,
-              size: 20,
-              color: color,
-            ),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                attachment.name,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: color, fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '${attachment.mimeType} • ${_formatBytes(attachment.size)}',
-          style: TextStyle(color: color.withValues(alpha: 0.82)),
-        ),
-        if (attachment.viewType != null) ...[
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: SizedBox(
-              width: 460,
-              height: mediaHeight,
-              child: buildPlatformMediaView(attachment.viewType!),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  static String _formatBytes(int bytes) {
-    if (bytes < 1024) {
-      return '$bytes B';
-    }
-    final kb = bytes / 1024;
-    if (kb < 1024) {
-      return '${kb.toStringAsFixed(1)} KB';
-    }
-    final mb = kb / 1024;
-    return '${mb.toStringAsFixed(1)} MB';
-  }
-}
-
-String _compactTime(DateTime time) =>
-    '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';

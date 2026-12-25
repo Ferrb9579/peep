@@ -9,7 +9,71 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:peep/app/app_lock.dart';
+import 'package:peep/models/peer_models.dart';
+import 'package:peep/storage/encrypted_store.dart';
+import 'package:peep/storage/message_history.dart';
+import 'package:peep/ui/chat_sheets.dart';
+import 'package:peep/ui/lock_screen.dart';
+import 'package:peep/ui/schedule_sheet.dart';
+
 import '../tool/ui_preview.dart';
+
+const _group = GroupSummary(
+  id: 'g',
+  name: 'The weekend crew',
+  members: ['maya', 'alex', 'jordan'],
+  owner: 'jordan',
+);
+
+/// Sheets and dialogs, opened above the home screen.
+final _sheets = <String, void Function(BuildContext context)>{
+  'timer sheet': (context) => showTimerSheet(
+    context,
+    chosen: const Duration(days: 7),
+    onChosen: (_) {},
+  ),
+  'group sheet': (context) => showGroupInfo(
+    context,
+    changes: ChangeNotifier(),
+    group: () => _group,
+    username: 'jordan',
+    onRename: (_) async => null,
+    onAdd: (_) async => null,
+    onRemove: (_) async => null,
+    onLeave: () {},
+  ),
+  'forward sheet': (context) => pickForwardTarget(
+    context,
+    contacts: const ['maya', 'alex'],
+    groups: const [_group],
+  ),
+  'blocked sheet': (context) => showBlockedPeople(
+    context,
+    changes: ChangeNotifier(),
+    blocked: () => const {'mallory'},
+    onUnblock: (_) {},
+  ),
+  'starred sheet': (context) => showStarredMessages(
+    context,
+    messages: Future.value([
+      FoundMessage(
+        conversation: 'dm:jordan:maya',
+        message: ChatMessage(
+          id: '1',
+          text: 'The door code is 4711',
+          isLocal: false,
+          sentAt: DateTime.now(),
+        ),
+      ),
+    ]),
+    nameOf: (_) => 'maya',
+    onOpen: (_) {},
+  ),
+  'schedule sheet': pickScheduleTime,
+  'lock dialog': (context) =>
+      showAppLockDialog(context, AppLock(store: MemorySecretStore())),
+};
 
 typedef _Ink = ({String label, bool icon, Rect rect, Element element});
 
@@ -129,7 +193,11 @@ void main() {
         'calls',
         'account',
         'chat',
+        'details',
         'call',
+        'lock',
+        'archive',
+        ..._sheets.keys,
       ]) {
         testWidgets('$screen lines up on ${platform.name} at $size', (
           tester,
@@ -142,16 +210,24 @@ void main() {
           final tab = switch (screen) {
             'settings' => 'Settings',
             'calls' => 'Calls',
+            'archive' => 'Archived',
             _ => null,
           };
+          final sheet = _sheets[screen];
           await tester.pumpWidget(
-            PreviewApp(screen: tab == null ? screen : 'home'),
+            PreviewApp(screen: tab == null && sheet == null ? screen : 'home'),
           );
           await tester.pump(const Duration(seconds: 1));
           if (tab != null) {
             await tester.tap(find.text(tab).last);
             await tester.pump(const Duration(seconds: 1));
           }
+          if (sheet != null) {
+            sheet(tester.element(find.text('Chats').first));
+            await tester.pump();
+            await tester.pump(const Duration(seconds: 1));
+          }
+          expect(tester.takeException(), isNull);
           final misaligned = _misaligned(tester);
           debugDefaultTargetPlatformOverride = null;
           expect(misaligned, isEmpty);
@@ -159,4 +235,32 @@ void main() {
       }
     }
   }
+
+  testWidgets('rows of the chat list share their left edge', (tester) async {
+    tester.view
+      ..physicalSize = const Size(1280, 1000)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const PreviewApp(screen: 'home'));
+    await tester.pump(const Duration(seconds: 1));
+    final names = tester.getTopLeft(find.text('Maya').first).dx;
+    for (final name in ['Alex', 'The weekend crew', 'Archived']) {
+      expect(tester.getTopLeft(find.text(name).first).dx, names, reason: name);
+    }
+  });
+
+  testWidgets('dialogs stay readable on a wide window', (tester) async {
+    tester.view
+      ..physicalSize = const Size(1280, 800)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const PreviewApp(screen: 'home'));
+    _sheets['lock dialog']!(tester.element(find.text('Chats').first));
+    await tester.pumpAndSettle();
+    final dialog = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(Material),
+    );
+    expect(tester.getSize(dialog.first).width, lessThanOrEqualTo(440));
+  });
 }

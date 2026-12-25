@@ -285,6 +285,8 @@ ThemeData buildPeepTheme([
       surfaceTintColor: Colors.transparent,
       shape: rounded(20),
       titleTextStyle: text(19, FontWeight.w700, 1.3),
+      // Long texts wrap instead of stretching the dialog across a window.
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 440),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: raised,
@@ -296,11 +298,17 @@ ThemeData buildPeepTheme([
       ),
     ),
     listTileTheme: ListTileThemeData(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
       iconColor: colors.muted,
       shape: rounded(12),
       titleTextStyle: text(15, FontWeight.w500, 1.35),
       subtitleTextStyle: text(
         13,
+        FontWeight.w400,
+        1.4,
+      ).copyWith(color: colors.muted),
+      leadingAndTrailingTextStyle: text(
+        14,
         FontWeight.w400,
         1.4,
       ).copyWith(color: colors.muted),
@@ -334,7 +342,6 @@ ThemeData buildPeepTheme([
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      width: 380,
       backgroundColor: dark ? const Color(0xff33363e) : PeepColors.ink,
       contentTextStyle: text(
         14,

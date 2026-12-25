@@ -66,6 +66,9 @@ class _TransportClosed implements Exception {
 
 /// Encrypted messaging for one open conversation, independent of platform and
 /// of WebRTC: queuing, attachments, de-duplication and acknowledgements.
+/// The longest time a disappearing message can be kept.
+const longestTimer = Duration(days: 366);
+
 abstract class Messenger {
   Messenger({
     required this.api,
@@ -121,6 +124,9 @@ abstract class Messenger {
   bool readReceipts = true;
   bool typingIndicators = true;
 
+  /// How long everyone keeps the messages sent from now on.
+  Duration? keepFor;
+
   bool get socketOpen => _socket?.isOpen ?? false;
   bool get closed => _closed;
 
@@ -143,6 +149,7 @@ abstract class Messenger {
     required bool silent,
     String? reference,
     DateTime? deliverAt,
+    int? part,
   });
 
   @protected
@@ -205,14 +212,33 @@ abstract class Messenger {
   }
 
   /// Sends a message now, or lets the server deliver it [at] a later time.
-  void sendText(String text, {DateTime? at}) {
+  void sendText(
+    String text, {
+    DateTime? at,
+    Quote? replyTo,
+    bool forwarded = false,
+  }) => _compose(text, at: at, replyTo: replyTo, forwarded: forwarded);
+
+  void _compose(
+    String text, {
+    AttachmentData? attachment,
+    DateTime? at,
+    Quote? replyTo,
+    required bool forwarded,
+  }) {
+    final sentAt = at ?? DateTime.now();
     final message = ChatMessage(
       id: _newId(),
       text: text,
       isLocal: true,
-      sentAt: at ?? DateTime.now(),
+      sentAt: sentAt,
+      attachment: attachment,
       status: MessageStatus.sending,
       scheduled: at != null,
+      replyTo: replyTo,
+      forwarded: forwarded,
+      keepFor: keepFor,
+      expiresAt: keepFor == null ? null : sentAt.add(keepFor!),
     );
     if (message.isWaiting) _scheduled[message.id!] = message;
     _enqueue(message);
@@ -268,7 +294,12 @@ abstract class Messenger {
     }
   }
 
-  void sendAttachment(AttachmentData attachment) {
+  void sendAttachment(
+    AttachmentData attachment, {
+    DateTime? at,
+    Quote? replyTo,
+    bool forwarded = false,
+  }) {
     validateAttachmentMetadata(
       name: attachment.name,
       mimeType: attachment.mimeType,
@@ -281,15 +312,12 @@ abstract class Messenger {
     )) {
       throw StateError('Could not prepare the selected attachment.');
     }
-    _enqueue(
-      ChatMessage(
-        id: _newId(),
-        text: attachment.name,
-        isLocal: true,
-        sentAt: DateTime.now(),
-        attachment: registerAttachment(attachment),
-        status: MessageStatus.sending,
-      ),
+    _compose(
+      attachment.name,
+      attachment: registerAttachment(attachment),
+      at: at,
+      replyTo: replyTo,
+      forwarded: forwarded,
     );
   }
 
@@ -378,14 +406,29 @@ abstract class Messenger {
       );
       return;
     }
+    final details = {
+      'replyTo': ?message.replyTo?.toJson(),
+      if (message.forwarded) 'forwarded': true,
+      'keepFor': ?message.keepFor?.inSeconds,
+    };
+    // The server collects the pieces of a scheduled attachment and delivers
+    // them together.
+    final deliverAt = message.isWaiting ? message.sentAt : null;
+    var part = 0;
     final attachment = message.attachment;
     if (attachment == null) {
       await _deliver(
-        {'kind': 'chat', 'id': id, 'text': message.text, 'sentAt': sentAt},
+        {
+          'kind': 'chat',
+          'id': id,
+          'text': message.text,
+          'sentAt': sentAt,
+          ...details,
+        },
         route,
         silent: false,
         reference: id,
-        deliverAt: message.isWaiting ? message.sentAt : null,
+        deliverAt: deliverAt,
       );
       return;
     }
@@ -397,15 +440,20 @@ abstract class Messenger {
         'mimeType': attachment.mimeType,
         'size': attachment.size,
         'sentAt': sentAt,
+        ...details,
       },
       route,
       silent: true,
+      reference: deliverAt == null ? null : id,
+      part: deliverAt == null ? null : part++,
     );
     final data = attachment.dataUrl;
     final step = route == _Route.channel
         ? attachmentChunkChars
         : _mailboxChunkChars;
     for (var offset = 0; offset < data.length; offset += step) {
+      // The server may refuse a scheduled attachment before all of it is sent.
+      if (deliverAt != null && !_outbox.containsKey(id)) return;
       await _deliver(
         {
           'kind': 'attachment-chunk',
@@ -414,6 +462,8 @@ abstract class Messenger {
         },
         route,
         silent: true,
+        reference: deliverAt == null ? null : id,
+        part: deliverAt == null ? null : part++,
       );
     }
     await _deliver(
@@ -421,6 +471,7 @@ abstract class Messenger {
       route,
       silent: false,
       reference: id,
+      deliverAt: deliverAt,
     );
   }
 
@@ -503,17 +554,17 @@ abstract class Messenger {
         if (_seen.add(key)) {
           _setTyping(null);
           callbacks.onMessage(
-            ChatMessage(
-              id: id,
-              text: payload['text'] as String,
-              isLocal: false,
-              sentAt: _sentAt(payload['sentAt']),
+            _received(
+              id,
+              payload['text'] as String,
               sender: sender,
+              sentAt: _sentAt(payload['sentAt']),
+              details: payload,
             ),
           );
         }
         onReceived(id);
-      case 'react' || 'edit' || 'delete':
+      case 'react' || 'edit' || 'delete' || 'timer':
         final event = ChatEvent.tryParse(payload);
         if (event == null || event.value.length > 100000) return;
         if (_seen.add(key)) callbacks.onEvent(event, sender);
@@ -527,6 +578,7 @@ abstract class Messenger {
               mimeType: payload['mimeType'] as String,
               size: payload['size'] as int,
               sentAt: _sentAt(payload['sentAt']),
+              details: payload,
             ),
             storedAt is int
                 ? DateTime.fromMillisecondsSinceEpoch(storedAt * 1000)
@@ -554,12 +606,12 @@ abstract class Messenger {
           }
           _seen.add(key);
           callbacks.onMessage(
-            ChatMessage(
-              id: id,
-              text: incoming.name,
-              isLocal: false,
-              sentAt: incoming.sentAt,
+            _received(
+              id,
+              incoming.name,
               sender: sender,
+              sentAt: incoming.sentAt,
+              details: incoming.details,
               attachment: registerAttachment(
                 AttachmentData(
                   name: incoming.name,
@@ -575,6 +627,34 @@ abstract class Messenger {
       case 'typing' when sender != null || this is DirectMessenger:
         _setTyping(sender ?? (this as DirectMessenger).contact);
     }
+  }
+
+  static ChatMessage _received(
+    String id,
+    String text, {
+    required String? sender,
+    required DateTime sentAt,
+    required Map<String, dynamic> details,
+    AttachmentData? attachment,
+  }) {
+    final keepFor = switch (details['keepFor']) {
+      final int seconds when seconds > 0 && seconds <= longestTimer.inSeconds =>
+        Duration(seconds: seconds),
+      _ => null,
+    };
+    return ChatMessage(
+      id: id,
+      text: text,
+      isLocal: false,
+      sentAt: sentAt,
+      sender: sender,
+      attachment: attachment,
+      replyTo: Quote.tryParse(details['replyTo']),
+      forwarded: details['forwarded'] == true,
+      keepFor: keepFor,
+      // Counts from now, so that nothing disappears before it was seen.
+      expiresAt: keepFor == null ? null : DateTime.now().add(keepFor),
+    );
   }
 
   void _setTyping(String? username) {
@@ -786,6 +866,7 @@ class DirectMessenger extends Messenger {
     required bool silent,
     String? reference,
     DateTime? deliverAt,
+    int? part,
   }) async {
     final envelope = await _session?.encrypt(payload);
     if (envelope == null) throw const _TransportClosed();
@@ -795,7 +876,12 @@ class DirectMessenger extends Messenger {
     } else {
       final sent =
           _socket?.send({
-            'type': deliverAt == null ? 'store' : 'schedule',
+            'type': part != null
+                ? 'schedule-part'
+                : deliverAt != null
+                ? 'schedule'
+                : 'store',
+            'part': ?part,
             'deliverAt': ?Messenger._unixSeconds(deliverAt),
             'payload': envelope,
             if (silent) 'silent': true,
@@ -953,12 +1039,16 @@ class GroupMessenger extends Messenger {
     required super.history,
     super.connector,
     required this.groupId,
-    required this.groupKey,
+    required this.keys,
+    required this.reloadKeys,
     required this.onConferenceRefresh,
   });
 
   final String groupId;
-  final Uint8List groupKey;
+  GroupKeyRing keys;
+
+  /// Fetches the group's current keys, after a message used an unknown one.
+  final Future<GroupKeyRing> Function() reloadKeys;
   final void Function() onConferenceRefresh;
 
   @override
@@ -984,8 +1074,12 @@ class GroupMessenger extends Messenger {
   Future<Map<String, dynamic>> _encrypt(Map<String, dynamic> payload) async => {
     'kind': 'group-e2ee',
     'v': 2,
-    ...await encryptJson(groupKey, {...payload, 'from': vault.username}),
+    'kid': GroupKeyRing.idOf(keys.current),
+    ...await encryptJson(keys.current, {...payload, 'from': vault.username}),
   };
+
+  Iterable<Uint8List> _keysFor(Object? id) =>
+      keys.keys.where((key) => id == null || GroupKeyRing.idOf(key) == id);
 
   @override
   Future<void> _deliver(
@@ -994,10 +1088,16 @@ class GroupMessenger extends Messenger {
     required bool silent,
     String? reference,
     DateTime? deliverAt,
+    int? part,
   }) async {
     final sent =
         _socket?.send({
-          'type': deliverAt == null ? 'group-e2ee' : 'schedule',
+          'type': part != null
+              ? 'schedule-part'
+              : deliverAt != null
+              ? 'schedule'
+              : 'group-e2ee',
+          'part': ?part,
           'deliverAt': ?Messenger._unixSeconds(deliverAt),
           'payload': await _encrypt(payload),
           if (silent) 'silent': true,
@@ -1005,6 +1105,17 @@ class GroupMessenger extends Messenger {
         }) ??
         false;
     if (!sent) throw const _TransportClosed();
+  }
+
+  Future<Map<String, dynamic>> _decrypt(Map<String, dynamic> envelope) async {
+    for (final key in _keysFor(envelope['kid'])) {
+      try {
+        return await decryptJson(key, envelope);
+      } on CryptoFailure {
+        continue; // Messages without a key id may use any of them.
+      }
+    }
+    throw const CryptoFailure('A group message uses an unknown key.');
   }
 
   @override
@@ -1017,11 +1128,12 @@ class GroupMessenger extends Messenger {
       case 'group-e2ee' || 'group-stored'
           when frame['payload'] is Map<String, dynamic>:
         final stored = frame['type'] == 'group-stored' ? frame : null;
-        noteStored(stored?['id']);
-        final payload = await decryptJson(
-          groupKey,
-          frame['payload'] as Map<String, dynamic>,
-        );
+        final envelope = frame['payload'] as Map<String, dynamic>;
+        final id = envelope['kid'];
+        if (_keysFor(id).isEmpty) keys = await reloadKeys();
+        // Stays on the server until a member shares the key.
+        noteStored(stored?['id'], held: _keysFor(id).isEmpty);
+        final payload = await _decrypt(envelope);
         // The server vouches for the connection and the payload for the
         // author, so neither can attribute a message to someone else alone.
         final sender = payload['from'];

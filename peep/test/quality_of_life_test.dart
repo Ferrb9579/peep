@@ -228,9 +228,7 @@ void main() {
       expect(tester.takeException(), null);
     },
   );
-  testWidgets('copy confirms success and quote preserves the existing draft', (
-    tester,
-  ) async {
+  testWidgets('copy confirms success', (tester) async {
     String? copied;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform,
@@ -265,16 +263,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(copied, 'Bring coffee\nand cake');
     expect(find.text('Copied to clipboard'), findsOneWidget);
-    input.text = 'My draft';
-    await tester.tap(find.byTooltip('Message actions'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Quote in reply'));
-    await tester.pumpAndSettle();
-    expect(input.text, '> Bring coffee\n> and cake\n\nMy draft');
-    expect(
-      tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
-      true,
-    );
   });
   testWidgets(
     'screen-only defaults fix invalid input and preserve audio/camera',
@@ -408,8 +396,6 @@ void main() {
     expect(find.byTooltip('Message actions'), findsNothing);
     await tester.longPress(find.text('Hold me'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Quote in reply'));
-    await tester.pumpAndSettle();
-    expect(input.text, startsWith('> Hold me'));
+    expect(find.text('Copy message'), findsOneWidget);
   });
 }
